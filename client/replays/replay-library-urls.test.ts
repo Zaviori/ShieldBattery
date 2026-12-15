@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'vitest'
+import { encodePrettyId } from '../../common/pretty-id'
 import {
   encodeViewPathname,
+  getBrowsePlaylistPath,
   isShowingLibraryHref,
   parseViewPathname,
   replaysHrefFromRemembered,
@@ -133,5 +135,12 @@ describe('isShowingLibraryHref', () => {
     expect(isShowingLibraryHref('/replays/playlists/3', '/replays/playlists/4')).toBe(false)
     expect(isShowingLibraryHref('/games', '/replays')).toBe(false)
     expect(isShowingLibraryHref('/', '/replays')).toBe(false)
+  })
+})
+
+describe('getBrowsePlaylistPath', () => {
+  test('links to a shared playlist by its pretty id', () => {
+    const id = '11111111-1111-4111-8111-111111111111'
+    expect(getBrowsePlaylistPath(id)).toBe(`/replays/browse/${encodePrettyId(id)}`)
   })
 })

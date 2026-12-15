@@ -75,6 +75,16 @@ const SourceBadgeBnet = styled.div`
   text-transform: uppercase;
 `
 
+const NotInFoldersBadge = styled.div`
+  ${labelMedium};
+
+  padding: 2px 8px;
+
+  border-radius: 6px;
+  border: 1px solid var(--theme-outline);
+  color: var(--theme-on-surface-variant);
+`
+
 const ErrorNote = styled.div`
   ${bodyMedium};
   color: var(--theme-on-surface-variant);
@@ -108,7 +118,8 @@ const PlaylistChip = styled.div`
 /**
  * Builds the "more actions" menu items shared between the inspector's overflow menu and the
  * library's row context menu: add/remove-from-playlist, an optional reorder pair, view-game-page,
- * show-in-explorer, and move-to-recycle-bin. Watch/Bookmark aren't included here since each caller
+ * show-in-explorer, and move-to-recycle-bin (the last two only for replays that have a file).
+ * Watch/Bookmark aren't included here since each caller
  * surfaces those differently (dedicated buttons in the inspector, leading menu items in the
  * context menu).
  *
@@ -122,6 +133,7 @@ export function getReplayActionMenuItems({
   inPlaylistView,
   closeMenu,
   onOpenAddToPlaylist,
+  onOpenAddSeriesToPlaylist,
   onRemoveFromPlaylist,
   onReveal,
   onMoveToRecycleBin,
@@ -133,6 +145,8 @@ export function getReplayActionMenuItems({
   inPlaylistView: boolean
   closeMenu: () => void
   onOpenAddToPlaylist: (event: React.MouseEvent | KeyboardEvent) => void
+  /** Present only when the replay is in a best-of series that can be added as a whole. */
+  onOpenAddSeriesToPlaylist?: (event: React.MouseEvent | KeyboardEvent) => void
   onRemoveFromPlaylist: () => void
   onReveal: (entry: ReplayLibraryEntry) => void
   onMoveToRecycleBin: (entry: ReplayLibraryEntry) => void
@@ -161,6 +175,20 @@ export function getReplayActionMenuItems({
       }}
     />,
   ]
+
+  if (onOpenAddSeriesToPlaylist) {
+    items.push(
+      <MenuItem
+        key='add-series-to-playlist'
+        icon={<MaterialIcon icon='playlist_add' />}
+        text={t('replays.library.addSeriesToPlaylist', 'Add whole series to playlist…')}
+        onClick={event => {
+          closeMenu()
+          onOpenAddSeriesToPlaylist(event)
+        }}
+      />,
+    )
+  }
 
   if (inPlaylistView) {
     items.push(
@@ -213,6 +241,10 @@ export function getReplayActionMenuItems({
         }}
       />,
     )
+  }
+
+  if (entry.isRemote) {
+    return items
   }
 
   items.push(
@@ -299,6 +331,14 @@ export function getAddToPlaylistMenuItems({
 
 export interface ReplayInspectorProps {
   entry: ReplayLibraryEntry | undefined
+  /**
+   * Present only when the replay is in a series with hidden results. Builds the menu items for that
+   * series, which are then offered instead of the ones for the replay itself.
+   */
+  getHiddenSeriesItems?: (
+    closeMenu: () => void,
+    onOpenAddToPlaylist: (event: React.MouseEvent | KeyboardEvent) => void,
+  ) => React.ReactNode[]
   /** True when the list is day-grouped, so the panel's top should align with the first row. */
   alignWithFirstRow: boolean
   playlists: ReadonlyArray<ReplayPlaylist>
@@ -322,6 +362,7 @@ export interface ReplayInspectorProps {
 
 export function ReplayInspector({
   entry,
+  getHiddenSeriesItems,
   alignWithFirstRow,
   playlists,
   changeToken,
@@ -432,6 +473,17 @@ export function ReplayInspector({
           <SourceBadgeBnet>{t('replays.library.sourceTagBnet', 'B.NET')}</SourceBadgeBnet>
         </Tooltip>
       )}
+      {entry.isRemote ? (
+        <Tooltip
+          text={t(
+            'replays.library.notInFoldersTooltip',
+            'There is no file of this replay in your folders. It is downloaded when you watch it.',
+          )}>
+          <NotInFoldersBadge>
+            {t('replays.library.notInFolders', 'Not in your folders')}
+          </NotInFoldersBadge>
+        </Tooltip>
+      ) : null}
     </GameSidePanelChipsRow>
   )
 
@@ -457,33 +509,37 @@ export function ReplayInspector({
       />
       {/* Bookmarking keeps a button of its own rather than folding into the menu: it's a toggle
           whose amber fill is its label, and the library's rows carry the identical control. */}
-      <BookmarkButton
-        $bookmarked={bookmarked}
-        icon={<MaterialIcon icon='bookmark' filled={bookmarked} />}
-        title={
-          bookmarked
-            ? t('replays.library.removeBookmark', 'Remove bookmark')
-            : t('replays.library.bookmark', 'Bookmark')
-        }
-        onClick={() => onToggleBookmark(entry)}
-      />
+      {!getHiddenSeriesItems ? (
+        <BookmarkButton
+          $bookmarked={bookmarked}
+          icon={<MaterialIcon icon='bookmark' filled={bookmarked} />}
+          title={
+            bookmarked
+              ? t('replays.library.removeBookmark', 'Remove bookmark')
+              : t('replays.library.bookmark', 'Bookmark')
+          }
+          onClick={() => onToggleBookmark(entry)}
+        />
+      ) : null}
       <GameSidePanelOverflow
         renderItems={({ closeMenu, openSubmenu }) =>
-          getReplayActionMenuItems({
-            entry,
-            inPlaylistView,
-            closeMenu,
-            onOpenAddToPlaylist: openSubmenu,
-            onRemoveFromPlaylist,
-            onReveal,
-            onMoveToRecycleBin,
-            reorder:
-              inPlaylistView && canReorder
-                ? { canMoveUp, canMoveDown, onMoveUp, onMoveDown }
-                : undefined,
-            sbGameMissing,
-            t,
-          })
+          getHiddenSeriesItems
+            ? getHiddenSeriesItems(closeMenu, openSubmenu)
+            : getReplayActionMenuItems({
+                entry,
+                inPlaylistView,
+                closeMenu,
+                onOpenAddToPlaylist: openSubmenu,
+                onRemoveFromPlaylist,
+                onReveal,
+                onMoveToRecycleBin,
+                reorder:
+                  inPlaylistView && canReorder
+                    ? { canMoveUp, canMoveDown, onMoveUp, onMoveDown }
+                    : undefined,
+                sbGameMissing,
+                t,
+              })
         }
         renderSubmenu={({ closeSubmenu }) => (
           <MenuList dense={true}>

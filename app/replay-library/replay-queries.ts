@@ -231,9 +231,19 @@ export function buildReplaySqlQuery(filters: ReplayLibraryFilters): ReplaySqlQue
     whereClauses.push('r.parse_error = 0')
   }
 
+  // Games without a replay file are only in the library because the user put them in a playlist (or
+  // bookmarked them there), so they don't belong among the files.
+  if (filters.playlistId === undefined && !filters.bookmarked) {
+    whereClauses.push('r.is_remote = 0')
+  }
+
   const where = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(' AND ')}` : ''
   const orderBy = buildOrderByClause(filters)
-  const sql = `SELECT r.* FROM replays r${joinClause}${where} ORDER BY ${orderBy}`
+  const seriesColumns =
+    filters.playlistId !== undefined
+      ? ', pe.series_id, pe.series_best_of, pe.series_play_all, pe.series_no_set_length, pe.series_hidden'
+      : ''
+  const sql = `SELECT r.*${seriesColumns} FROM replays r${joinClause}${where} ORDER BY ${orderBy}`
   const countSql = `SELECT COUNT(*) AS count FROM replays r${joinClause}${where}`
 
   return { sql, countSql, params }

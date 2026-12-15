@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { GetGameResponse } from '../../common/games/games'
 import { fetchJson } from '../network/fetch'
-import { ensureReplayCached, startReplay } from '../replays/action-creators'
-import { watchGameReplay } from './action-creators'
+import { ensureReplayCached, saveReplayToLibrary, startReplay } from '../replays/action-creators'
+import { downloadGameReplays, saveGameReplays, watchGameReplay } from './action-creators'
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn() }))
 
@@ -18,6 +18,7 @@ vi.mock('../network/fetch', async importOriginal => ({
 }))
 vi.mock('../replays/action-creators', () => ({
   ensureReplayCached: vi.fn(),
+  saveReplayToLibrary: vi.fn(),
   startReplay: vi.fn((args: unknown) => ({ type: 'startReplay', args })),
 }))
 
@@ -96,6 +97,10 @@ describe('client/games/action-creators/watchGameReplay', () => {
       type: '@games/getGameRecord',
       payload: { replay: FRESH_REPLAY },
     })
+    expect(mocks.invoke).toHaveBeenLastCalledWith('replayLibrarySetServerReplay', GAME_ID, {
+      id: FRESH_REPLAY.id,
+      hash: FRESH_REPLAY.hash,
+    })
     expect(startReplay).toHaveBeenCalledWith({
       path: 'C:/cache/replay-1.rep',
       name: `Replay ${GAME_ID}`,
@@ -141,5 +146,64 @@ describe('client/games/action-creators/watchGameReplay', () => {
 
     expect(error).toBeUndefined()
     expect(startReplay).toHaveBeenCalled()
+  })
+})
+
+describe('client/games/action-creators/getting several replays', () => {
+  const GAME_IDS = ['game-1', 'game-2', 'game-3']
+  const makeReplay = (gameId: string) => ({ ...FRESH_REPLAY, gameId, id: `replay of ${gameId}` })
+
+  function run(action: typeof downloadGameReplays): Promise<unknown> {
+    return new Promise(resolve => {
+      const dispatch = (a: unknown) => {
+        if (typeof a === 'function') {
+          a(dispatch, vi.fn())
+        }
+      }
+      dispatch(action(GAME_IDS, { onSuccess: () => resolve(undefined), onError: resolve }))
+    })
+  }
+
+  beforeEach(() => {
+    mocks.invoke.mockReset()
+    vi.mocked(ensureReplayCached).mockReset().mockResolvedValue('C:/cache/replay.rep')
+    vi.mocked(saveReplayToLibrary)
+      .mockReset()
+      .mockImplementation((_replay, _destination, spec) => () => spec.onSuccess({} as any))
+    vi.mocked(fetchJson)
+      .mockReset()
+      .mockImplementation((async (url: string) => {
+        const gameId = GAME_IDS.find(id => url.endsWith(`games/${id}`))
+        return gameId ? { replay: makeReplay(gameId) } : undefined
+      }) as any)
+  })
+
+  test('downloads all of them to be watched from the library later', async () => {
+    expect(await run(downloadGameReplays)).toBeUndefined()
+    expect(vi.mocked(ensureReplayCached).mock.calls.map(([r]) => r)).toEqual(
+      GAME_IDS.map(makeReplay),
+    )
+    expect(mocks.invoke.mock.calls).toEqual(
+      GAME_IDS.map(id => [
+        'replayLibrarySetServerReplay',
+        id,
+        { id: makeReplay(id).id, hash: FRESH_REPLAY.hash },
+      ]),
+    )
+    expect(saveReplayToLibrary).not.toHaveBeenCalled()
+  })
+
+  test('saves all of them to the replay folder', async () => {
+    expect(await run(saveGameReplays)).toBeUndefined()
+    expect(vi.mocked(saveReplayToLibrary).mock.calls.map(([r, d]) => [r, d])).toEqual(
+      GAME_IDS.map(id => [makeReplay(id), { kind: 'library' }]),
+    )
+  })
+
+  test('gets the others if one of them fails, and then reports the error', async () => {
+    const error = new Error('test error')
+    vi.mocked(ensureReplayCached).mockRejectedValueOnce(error)
+    expect(await run(downloadGameReplays)).toBe(error)
+    expect(mocks.invoke).toHaveBeenCalledTimes(2)
   })
 })

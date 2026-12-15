@@ -1,4 +1,5 @@
 import { ReadonlyDeep } from 'type-fest'
+import { SeriesFormat, toSeriesFormat } from '../../common/games/best-of'
 import { GameRecordJson } from '../../common/games/games'
 import { ReplayLibraryEntry, ReplayLibraryPlayer } from '../../common/replays-library'
 import { SbUserId } from '../../common/users/sb-user-id'
@@ -176,4 +177,74 @@ export function groupReplaysByDay(entries: ReadonlyArray<ReplayLibraryEntry>): R
   }
 
   return groups
+}
+
+/**
+ * Returns where a replay is in a run of consecutive replays of the same best-of series, or
+ * `undefined` if it isn't in a series.
+ */
+export function getSeriesPosition(
+  entries: ReadonlyArray<ReplayLibraryEntry>,
+  index: number,
+): (SeriesFormat & { isFirst: boolean; isLast: boolean }) | undefined {
+  const series = entries[index].series
+  return series
+    ? {
+        ...toSeriesFormat(series),
+        isFirst: entries[index - 1]?.series?.id !== series.id,
+        isLast: entries[index + 1]?.series?.id !== series.id,
+      }
+    : undefined
+}
+
+/**
+ * Returns the replays to list for a playlist: each best-of series with hidden results is only there
+ * once, as its first game, because the number of rows would give away how long it was.
+ */
+export function collapseHiddenSeries(
+  entries: ReadonlyArray<ReplayLibraryEntry>,
+  hiddenEntries: ReadonlyArray<ReplayLibraryEntry>,
+): ReplayLibraryEntry[] {
+  const seenIds = new Set<string>()
+  return entries.flatMap(entry => {
+    if (!entry.series?.isHidden) {
+      return [entry]
+    }
+    const seriesId = entry.series.id
+    if (seenIds.has(seriesId)) {
+      return []
+    }
+    seenIds.add(seriesId)
+    return [hiddenEntries.find(e => e.series?.id === seriesId) ?? entry]
+  })
+}
+
+/** Returns the replays that listed rows stand for, which is the reverse of `collapseHiddenSeries`. */
+export function expandHiddenSeries(
+  rows: ReadonlyArray<ReplayLibraryEntry>,
+  hiddenEntries: ReadonlyArray<ReplayLibraryEntry>,
+): ReplayLibraryEntry[] {
+  return rows.flatMap(row =>
+    row.series?.isHidden ? hiddenEntries.filter(e => e.series?.id === row.series!.id) : [row],
+  )
+}
+
+/**
+ * Returns the position in a playlist that moves a replay just past the listed row before it
+ * (`delta` -1) or after it (1), which can stand for several replays (see `collapseHiddenSeries`).
+ */
+export function getPositionPastRow(
+  entries: ReadonlyArray<ReplayLibraryEntry>,
+  rows: ReadonlyArray<ReplayLibraryEntry>,
+  rowIndex: number,
+  delta: -1 | 1,
+): number {
+  const neighbor = rows.at(rowIndex + delta)
+  // The next row may not be loaded yet.
+  if (!neighbor) {
+    return entries.length
+  }
+  const isInRow = (e: ReplayLibraryEntry) =>
+    neighbor.series?.isHidden ? e.series?.id === neighbor.series.id : e.id === neighbor.id
+  return delta < 0 ? entries.findIndex(isInRow) : entries.findLastIndex(isInRow)
 }

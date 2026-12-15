@@ -4,6 +4,7 @@ import { gamePageMetadata } from '../games/game-page-meta'
 import { leaguePageMetadata } from '../leagues/league-page-meta'
 import { lobbyPageMetadata } from '../lobbies/lobby-page-meta'
 import { newsPostPageMetadata } from '../news/news-page-meta'
+import { sharedPlaylistPageMetadata } from '../shared-playlists/shared-playlist-page-meta'
 import { userPageMetadata } from '../users/user-page-meta'
 import { PageMetadata, PageMetadataContext, resolvePageMetadata } from './page-metadata'
 
@@ -27,11 +28,16 @@ vi.mock('../lobbies/lobby-page-meta', () => ({
   lobbyPageMetadata: vi.fn(),
 }))
 
+vi.mock('../shared-playlists/shared-playlist-page-meta', () => ({
+  sharedPlaylistPageMetadata: vi.fn(),
+}))
+
 const newsPostPageMetadataMock = asMockedFunction(newsPostPageMetadata)
 const leaguePageMetadataMock = asMockedFunction(leaguePageMetadata)
 const userPageMetadataMock = asMockedFunction(userPageMetadata)
 const gamePageMetadataMock = asMockedFunction(gamePageMetadata)
 const lobbyPageMetadataMock = asMockedFunction(lobbyPageMetadata)
+const sharedPlaylistPageMetadataMock = asMockedFunction(sharedPlaylistPageMetadata)
 
 const CONTEXT: PageMetadataContext = {
   canonicalHost: 'https://shieldbattery.net',
@@ -53,6 +59,7 @@ describe('page-metadata/page-metadata', () => {
     userPageMetadataMock.mockReset()
     gamePageMetadataMock.mockReset()
     lobbyPageMetadataMock.mockReset()
+    sharedPlaylistPageMetadataMock.mockReset()
   })
 
   test('matches a news post route and calls the resolver with the id param (no wildcard)', async () => {
@@ -183,6 +190,14 @@ describe('page-metadata/page-metadata', () => {
       { id: 'abc123', '*': 'some-lobby-slug' },
       CONTEXT,
     )
+  })
+
+  test('matches the shared playlist route and calls the resolver with the id param', async () => {
+    sharedPlaylistPageMetadataMock.mockResolvedValueOnce(undefined)
+
+    await resolvePageMetadata('/playlists/abc123', CONTEXT)
+
+    expect(sharedPlaylistPageMetadataMock).toHaveBeenCalledWith({ id: 'abc123' }, CONTEXT)
   })
 
   test('resolves a static route to its fixed title/description/canonical url', async () => {

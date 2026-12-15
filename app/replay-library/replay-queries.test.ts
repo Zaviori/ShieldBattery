@@ -21,12 +21,12 @@ describe('app/replay-library/replay-queries/escapeLike', () => {
 })
 
 describe('app/replay-library/replay-queries/buildReplaySqlQuery', () => {
-  test('no filters (default) yields a plain newest-first query with no minimum-length floor', () => {
+  test('no filters (default) yields a newest-first query of all replay files with no minimum-length floor', () => {
     const { sql, params } = buildReplaySqlQuery({})
     expect(sql).toBe(
-      'SELECT r.* FROM replays r ORDER BY r.parse_error ASC, r.game_time DESC, r.id ASC',
+      'SELECT r.* FROM replays r WHERE r.is_remote = 0 ' +
+        'ORDER BY r.parse_error ASC, r.game_time DESC, r.id ASC',
     )
-    expect(sql).not.toContain('WHERE')
     expect(params).toEqual([])
   })
 
@@ -35,6 +35,7 @@ describe('app/replay-library/replay-queries/buildReplaySqlQuery', () => {
     expect(sql).toBe(
       'SELECT r.* FROM replays r ' +
         'WHERE (r.parse_error != 0 OR r.duration_frames IS NULL OR r.duration_frames >= ?) ' +
+        'AND r.is_remote = 0 ' +
         'ORDER BY r.parse_error ASC, r.game_time DESC, r.id ASC',
     )
     expect(params).toEqual([2880])
@@ -55,7 +56,8 @@ describe('app/replay-library/replay-queries/buildReplaySqlQuery', () => {
     expect(countSql).toBe(
       "SELECT COUNT(*) AS count FROM replays r WHERE r.map_name LIKE ? ESCAPE '\\' " +
         'AND r.game_type = ? ' +
-        'AND r.parse_error = 0',
+        'AND r.parse_error = 0 ' +
+        'AND r.is_remote = 0',
     )
     expect(countSql).not.toContain('ORDER BY')
     expect(params).toEqual(['%Fighting Spirit%', 2])
@@ -315,6 +317,12 @@ describe('app/replay-library/replay-queries/buildReplaySqlQuery playlist filter'
     expect(sql).toContain(join)
     expect(countSql).toContain(join)
     expect(params).toEqual([7])
+  })
+
+  test('only playlists and bookmarks include games without a replay file', () => {
+    expect(buildReplaySqlQuery({ playlistId: 7 }).sql).not.toContain('r.is_remote')
+    expect(buildReplaySqlQuery({ bookmarked: true }).sql).not.toContain('r.is_remote')
+    expect(buildReplaySqlQuery({ mapName: 'Fighting Spirit' }).sql).toContain('r.is_remote = 0')
   })
 
   test('playlistId alone does not exclude parse-error rows (curation, not a value filter)', () => {

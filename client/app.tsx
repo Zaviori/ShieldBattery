@@ -40,6 +40,7 @@ import { RootState } from './root-reducer'
 import { getServerConfig } from './server-config-storage'
 import { useIsSettingsOpen } from './settings/action-creators'
 import { GameDefaultsFirstRunPrompt } from './settings/game/game-defaults-first-run-prompt'
+import { SharedPlaylistSync } from './shared-playlists/shared-playlist-sync'
 import { SnackbarOverlay } from './snackbars/snackbar-overlay'
 import GlobalStyle from './styles/global'
 import ResetStyle from './styles/reset'
@@ -288,6 +289,7 @@ const AppContent = React.memo(() => {
       {IS_ELECTRON ? <GameDefaultsFirstRunPrompt /> : null}
       {IS_ELECTRON ? <DiscordActivityFirstRunPrompt /> : null}
       {IS_ELECTRON ? <DiscordActivitySync /> : null}
+      {IS_ELECTRON ? <SharedPlaylistSync /> : null}
       <LazyConnectedSettings />
       <DraftScreenOverlay />
       <ConnectedDialogOverlay />

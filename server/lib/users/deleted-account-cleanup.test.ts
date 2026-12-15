@@ -7,6 +7,7 @@ import ChatService from '../chat/chat-service'
 import { deleteInviteLinksOfDeletedAccounts } from '../chat/invite-link-models'
 import logger from '../logging/logger'
 import NotificationService from '../notifications/notification-service'
+import { deleteSharedPlaylistsOfDeletedAccounts } from '../shared-playlists/shared-playlist-models'
 import WhisperService from '../whispers/whisper-service'
 import { DeletedAccountCleanup } from './deleted-account-cleanup'
 import { UserRelationshipService } from './user-relationship-service'
@@ -16,6 +17,9 @@ vi.mock('../chat/chat-models', () => ({ findDeletedAccountsInChannels: vi.fn() }
 vi.mock('../chat/chat-service', () => ({ default: class {} }))
 vi.mock('../chat/invite-link-models', () => ({ deleteInviteLinksOfDeletedAccounts: vi.fn() }))
 vi.mock('../notifications/notification-service', () => ({ default: class {} }))
+vi.mock('../shared-playlists/shared-playlist-models', () => ({
+  deleteSharedPlaylistsOfDeletedAccounts: vi.fn(),
+}))
 vi.mock('../whispers/whisper-service', () => ({ default: class {} }))
 vi.mock('./user-relationship-service', () => ({ UserRelationshipService: class {} }))
 
@@ -45,6 +49,7 @@ describe('users/deleted-account-cleanup', () => {
     userRelationshipService.removeDeletedAccountRelationships.mockResolvedValue(0)
     notificationService.clearFriendRequestsFromDeletedAccounts.mockResolvedValue(0)
     whisperService.closeDeletedAccountSessions.mockResolvedValue(0)
+    asMockedFunction(deleteSharedPlaylistsOfDeletedAccounts).mockResolvedValue(0)
 
     cleanup = new DeletedAccountCleanup(
       chatService as any as ChatService,
@@ -61,6 +66,7 @@ describe('users/deleted-account-cleanup', () => {
     userRelationshipService.removeDeletedAccountRelationships.mockResolvedValue(4)
     notificationService.clearFriendRequestsFromDeletedAccounts.mockResolvedValue(7)
     whisperService.closeDeletedAccountSessions.mockResolvedValue(5)
+    asMockedFunction(deleteSharedPlaylistsOfDeletedAccounts).mockResolvedValue(8)
 
     await expect(cleanup.sweep()).resolves.toEqual({
       channelMemberships: 3,
@@ -68,6 +74,7 @@ describe('users/deleted-account-cleanup', () => {
       relationships: 4,
       friendRequestNotifications: 7,
       whisperSessions: 5,
+      sharedPlaylists: 8,
     })
     expect(chatService.removeUserFromAllChannels.mock.calls).toEqual([[USER_A], [USER_B]])
     expect(logger.error).not.toHaveBeenCalled()
@@ -104,6 +111,7 @@ describe('users/deleted-account-cleanup', () => {
       relationships: 0,
       friendRequestNotifications: 3,
       whisperSessions: 2,
+      sharedPlaylists: 0,
     })
     expect(logger.error).toHaveBeenCalledTimes(2)
   })
@@ -158,10 +166,21 @@ describe('users/deleted-account-cleanup', () => {
       order.push('whispers')
       return 0
     })
+    asMockedFunction(deleteSharedPlaylistsOfDeletedAccounts).mockImplementation(async () => {
+      order.push('sharedPlaylists')
+      return 0
+    })
 
     await cleanup.sweep()
 
-    expect(order).toEqual(['channels', 'inviteLinks', 'relationships', 'notifications', 'whispers'])
+    expect(order).toEqual([
+      'channels',
+      'inviteLinks',
+      'relationships',
+      'notifications',
+      'whispers',
+      'sharedPlaylists',
+    ])
   })
 
   test('keeps going when removing invite links fails', async () => {
@@ -177,6 +196,7 @@ describe('users/deleted-account-cleanup', () => {
       relationships: 4,
       friendRequestNotifications: 0,
       whisperSessions: 2,
+      sharedPlaylists: 0,
     })
     expect(logger.error).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ err: expect.any(Error) }),
@@ -206,6 +226,7 @@ describe('users/deleted-account-cleanup', () => {
     userRelationshipService.removeDeletedAccountRelationships.mockResolvedValue(4)
     notificationService.clearFriendRequestsFromDeletedAccounts.mockResolvedValue(7)
     whisperService.closeDeletedAccountSessions.mockResolvedValue(5)
+    asMockedFunction(deleteSharedPlaylistsOfDeletedAccounts).mockResolvedValue(8)
 
     await cleanup.sweep()
     await cleanup.sweep()
@@ -216,6 +237,7 @@ describe('users/deleted-account-cleanup', () => {
       relationship: 8,
       friend_request_notification: 14,
       whisper_session: 10,
+      shared_playlist: 16,
     })
     expect(await metricValues('shieldbattery_deleted_account_cleanup_failures_total')).toEqual({})
   })
@@ -226,6 +248,7 @@ describe('users/deleted-account-cleanup', () => {
     userRelationshipService.removeDeletedAccountRelationships.mockRejectedValue(new Error('x'))
     notificationService.clearFriendRequestsFromDeletedAccounts.mockRejectedValue(new Error('n'))
     whisperService.closeDeletedAccountSessions.mockRejectedValue(new Error('y'))
+    asMockedFunction(deleteSharedPlaylistsOfDeletedAccounts).mockRejectedValue(new Error('p'))
 
     await cleanup.sweep()
 
@@ -235,6 +258,7 @@ describe('users/deleted-account-cleanup', () => {
       relationships: 1,
       notifications: 1,
       whispers: 1,
+      shared_playlists: 1,
     })
     expect(await metricValues('shieldbattery_deleted_account_cleanup_removals_total')).toEqual({})
   })

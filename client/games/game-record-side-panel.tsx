@@ -8,7 +8,8 @@ import { MaterialIcon } from '../icons/material/material-icon'
 import logger from '../logging/logger'
 import { MenuItem } from '../material/menu/item'
 import { getServerOrigin } from '../network/server-url'
-import { useAppSelector } from '../redux-hooks'
+import { useAppDispatch, useAppSelector } from '../redux-hooks'
+import { openAddToPlaylistDialog } from '../shared-playlists/action-creators'
 import { labelMedium } from '../styles/typography'
 import { getGameResultsUrl, recordReplayView } from './action-creators'
 import { useGameRecordFeedback } from './game-feedback'
@@ -102,6 +103,7 @@ function GameRecordSidePanelContent({
   className,
 }: GameRecordSidePanelContentProps) {
   const { t } = useTranslation()
+  const dispatch = useAppDispatch()
   const map = useAppSelector(s => s.maps.byId.get(game.mapId))
   const { replayInfo, onWatchReplay, isStartingReplay } = useGameReplayActions(game.id)
   const feedback = useGameRecordFeedback(game.id, game)
@@ -164,6 +166,15 @@ function GameRecordSidePanelContent({
                 onClick={() => {
                   closeMenu()
                   onViewResults(game.id)
+                }}
+              />,
+              <MenuItem
+                key='add-to-playlist'
+                icon={<MaterialIcon icon='playlist_add' />}
+                text={t('replays.library.addToPlaylist', 'Add to playlist…')}
+                onClick={() => {
+                  closeMenu()
+                  dispatch(openAddToPlaylistDialog([game]))
                 }}
               />,
               <MenuItem

@@ -14,6 +14,7 @@ import { listRecentUnresolvedGameReportTimes } from '../games/game-reports-model
 import logger from '../logging/logger'
 import { getPermissions } from '../models/permissions'
 import { RedisSubscriber } from '../redis/redis'
+import { listRecentUnresolvedSharedPlaylistReportTimes } from '../shared-playlists/shared-playlist-report-models'
 import { Clock } from '../time/clock'
 import { UserSocketsGroup, UserSocketsManager } from '../websockets/socket-groups'
 import { TypedPublisher } from '../websockets/typed-publisher'
@@ -22,6 +23,7 @@ const KIND_PERMISSIONS: Record<AdminReportKind, keyof SbPermissions> = {
   bugReports: 'manageBugReports',
   gameReports: 'manageGameReports',
   reviewRequests: 'manageGameReports',
+  playlistReports: 'manageGameReports',
 }
 
 const ALL_KINDS = Object.keys(KIND_PERMISSIONS) as AdminReportKind[]
@@ -33,12 +35,13 @@ const KIND_QUERIES: Record<
   bugReports: listRecentUnresolvedBugReportTimes,
   gameReports: listRecentUnresolvedGameReportTimes,
   reviewRequests: listRecentPendingReviewRequestTimes,
+  playlistReports: listRecentUnresolvedSharedPlaylistReportTimes,
 }
 
 /**
- * Pushes the recent unresolved bug report, game report and game review request counts to connected
- * admins. Each report kind has
- * its own socket path, and only users holding that kind's permission are subscribed to it.
+ * Pushes the recent unresolved bug report, game report, game review request and playlist report
+ * counts to connected admins. Each report kind has its own socket path, and only users holding that
+ * kind's permission are subscribed to it.
  */
 @singleton()
 export class AdminReportCountsService {

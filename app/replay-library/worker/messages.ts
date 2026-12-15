@@ -1,11 +1,16 @@
+import { PlaylistSeriesInfo } from '../../../common/games/best-of'
 import {
+  RemoteReplayGame,
   ReplayBackfillProgress,
-  ReplayLibraryEntry,
   ReplayLibraryFilters,
   ReplayLibraryFolderListing,
+  ReplayLibraryQueryResult,
   ReplayLibraryStatus,
   ReplayPlaylist,
+  ReplayPlaylistShare,
+  ServerReplay,
 } from '../../../common/replays-library'
+import { SbUserId } from '../../../common/users/sb-user-id'
 
 /** The data handed to the replay DB worker at construction time (via `workerData`). */
 export interface ReplayDbWorkerData {
@@ -13,12 +18,6 @@ export interface ReplayDbWorkerData {
   dbPath: string
   /** Absolute paths of the replay folders to index (each watched recursively). */
   watchedFolders: string[]
-}
-
-/** A page of query results, matching `ReplayDb.query`'s return shape. */
-export interface ReplayQueryResult {
-  entries: ReplayLibraryEntry[]
-  total: number
 }
 
 /**
@@ -30,7 +29,7 @@ export interface ReplayQueryResult {
  * table.
  */
 export interface ReplayDbCalls {
-  query: (filters: ReplayLibraryFilters) => ReplayQueryResult
+  query: (filters: ReplayLibraryFilters) => ReplayLibraryQueryResult
   status: () => ReplayLibraryStatus
   /** Lists the folders inside `parent` (or the watched folders), per `listReplayFolders`. */
   folders: (parent?: string) => ReplayLibraryFolderListing
@@ -41,10 +40,27 @@ export interface ReplayDbCalls {
   renamePlaylist: (playlistId: number, name: string) => void
   deletePlaylist: (playlistId: number) => void
   /** Returns the ids actually added (ones not already in the playlist). */
-  addToPlaylist: (playlistId: number, replayIds: number[]) => number[]
+  addToPlaylist: (playlistId: number, replayIds: number[], fromPlaylistId?: number) => number[]
+  addGamesToPlaylist: (
+    playlistId: number,
+    games: RemoteReplayGame[],
+    series?: PlaylistSeriesInfo,
+  ) => number[]
+  showSeriesResults: (playlistId: number, seriesId: string) => void
+  setServerReplay: (gameId: string, replay: ServerReplay) => void
   removeFromPlaylist: (playlistId: number, replayIds: number[]) => void
   movePlaylistEntry: (playlistId: number, replayId: number, toIndex: number) => void
   getPlaylistsForReplay: (replayId: number) => Array<{ id: number; name: string }>
+  getPlaylistsHoldingAll: (replayIds: number[]) => number[]
+  listPlaylistShares: (userId: SbUserId) => ReplayPlaylistShare[]
+  addPlaylistShare: (
+    sharedId: string,
+    playlistId: number,
+    userId: SbUserId,
+    syncedContent: string,
+  ) => void
+  setPlaylistShareSynced: (sharedId: string, syncedContent: string) => void
+  removePlaylistShare: (sharedId: string) => void
   findReplayIdByGameId: (gameId: string) => number | undefined
   /**
    * Parses and (re)indexes a single file immediately, then resolves with its index id (`undefined`

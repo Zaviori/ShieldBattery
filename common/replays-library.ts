@@ -1,3 +1,4 @@
+import { GameSeriesJson, PlaylistSeriesInfo } from './games/best-of'
 import {
   EncodedMatchupString,
   GameDurationFilter,
@@ -51,6 +52,44 @@ export interface ReplayLibraryEntry {
   players: ReplayLibraryPlayer[]
   /** Unix ms when this replay was bookmarked, or `undefined` if it isn't. */
   bookmarkedAt?: number
+  /**
+   * True if this is a ShieldBattery game whose replay isn't in the replay folders, so it has to be
+   * downloaded to watch it. `path`, `fileName` and `fileSize` aren't meaningful then.
+   */
+  isRemote: boolean
+  /** The best-of series that the replay is in, if it's in one in the playlist that was queried. */
+  series?: PlaylistSeriesInfo
+  /** The replay that the server had for this game when it was last checked. */
+  serverReplay?: ServerReplay
+}
+
+/** Identifies a replay that the server has, which is also how downloaded ones are stored. */
+export interface ServerReplay {
+  id: string
+  hash: string
+}
+
+/** A page of the replays that match a query. */
+export interface ReplayLibraryQueryResult {
+  entries: ReplayLibraryEntry[]
+  /** The number of matches across all pages. */
+  total: number
+  /**
+   * Every replay of the series with hidden results in the playlist that was queried, whether or not
+   * it matches, in the playlist's order. Only present when a playlist was queried.
+   */
+  hiddenEntries?: ReplayLibraryEntry[]
+}
+
+/**
+ * A ShieldBattery game that can be added to a local playlist without having its replay, with what's
+ * shown about a replay in the library.
+ */
+export interface RemoteReplayGame extends Pick<
+  ReplayLibraryEntry,
+  'gameTime' | 'mapName' | 'gameType' | 'durationFrames' | 'players' | 'serverReplay'
+> {
+  gameId: string
 }
 
 /**
@@ -69,8 +108,28 @@ export interface ReplayTrashResult {
 export interface ReplayPlaylist {
   id: number
   name: string
-  /** Number of replays currently in the playlist. */
-  count: number
+  /**
+   * Number of replays currently in the playlist, or `undefined` if that would give away how long a
+   * series with hidden results was.
+   */
+  count?: number
+}
+
+/** A link to a local playlist that was shared through the server. */
+export interface ReplayPlaylistShare {
+  /** The id of the shared playlist on the server. */
+  sharedId: string
+  /** The content that was last sent to the server, as made by `toSharedContentKey`. */
+  syncedContent: string
+  /** The local playlist as it is now, or `undefined` if it was deleted. */
+  playlist?: {
+    id: number
+    name: string
+    /** The ShieldBattery games in the playlist, in order. May contain duplicates. */
+    gameIds: string[]
+    /** The best-of series that games were added to the playlist as. */
+    series: GameSeriesJson[]
+  }
 }
 
 /**

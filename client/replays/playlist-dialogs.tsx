@@ -1,7 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import styled from 'styled-components'
+import swallowNonBuiltins from '../../common/async/swallow-non-builtins'
 import { TypedIpcRenderer } from '../../common/ipc'
+import { MAX_PLAYLIST_NAME_LENGTH } from '../../common/shared-playlists'
+import { useSelfUser } from '../auth/auth-utils'
 import { CommonDialogProps } from '../dialogs/common-dialog-props'
 import { useForm, useFormCallbacks } from '../forms/form-hook'
 import { composeValidators, maxLength, required } from '../forms/validators'
@@ -13,8 +16,6 @@ import { LoadingDotsArea } from '../progress/dots'
 import { bodyLarge } from '../styles/typography'
 
 const ipcRenderer = new TypedIpcRenderer()
-
-const MAX_PLAYLIST_NAME_LENGTH = 64
 
 const playlistNameValidator = composeValidators(
   required(t => t('replays.library.playlist.nameRequired', 'Enter a playlist name')),
@@ -205,8 +206,20 @@ export function DeletePlaylistDialog({
   name,
 }: DeletePlaylistDialogProps) {
   const { t } = useTranslation()
+  const selfUserId = useSelfUser()?.id
+  const [isShared, setIsShared] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [lastError, setLastError] = useState<Error>()
+
+  useEffect(() => {
+    if (selfUserId === undefined) {
+      return
+    }
+    ipcRenderer
+      .invoke('replayLibraryListPlaylistShares', selfUserId)
+      ?.then(shares => setIsShared(shares.some(s => s.playlist?.id === playlistId)))
+      .catch(swallowNonBuiltins)
+  }, [playlistId, selfUserId])
 
   const onDelete = () => {
     setDeleting(true)
@@ -255,6 +268,9 @@ export function DeletePlaylistDialog({
           'Delete "{{name}}"? Its entries will be removed, but the replay files on disk will not be affected.',
           { name },
         )}
+        {isShared ? (
+          <> {t('replays.library.playlist.deleteSharedBody', 'Its link will stop working.')}</>
+        ) : null}
       </Body>
     </StyledDialog>
   )

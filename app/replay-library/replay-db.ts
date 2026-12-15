@@ -5,19 +5,28 @@ import type { Database as SqliteDatabase, Statement } from 'better-sqlite3'
 // addon dynamically, so a build would silently drop it and the packaged app would fail to load.
 import Database from 'better-sqlite3/win32-x64'
 import path from 'node:path'
+import {
+  collectPlaylistSeries,
+  PlaylistSeriesInfo,
+  toSeriesFormat,
+} from '../../common/games/best-of'
 import { RaceChar } from '../../common/races'
 import {
+  RemoteReplayGame,
   ReplayLibraryEntry,
   ReplayLibraryFilters,
   ReplayLibraryPlayer,
+  ReplayLibraryQueryResult,
   ReplayPlaylist,
+  ReplayPlaylistShare,
+  ServerReplay,
 } from '../../common/replays-library'
-import { makeSbUserId } from '../../common/users/sb-user-id'
+import { makeSbUserId, SbUserId } from '../../common/users/sb-user-id'
 import { reorderPlaylistEntries } from './playlist-order'
 import { deriveTeamLayout, IndexedReplay } from './replay-parser'
 import { buildReplaySqlQuery } from './replay-queries'
 
-const SCHEMA_VERSION = 9
+const SCHEMA_VERSION = 13
 
 /** Max number of bind parameters per statement; keeps `IN (...)` lists within SQLite limits. */
 const MAX_IN_PARAMS = 900
@@ -37,6 +46,19 @@ interface DbReplayRow {
   team_size: number | null
   matchup: string | null
   bookmarked_at: number | null
+  is_remote: number
+  /** Only selected when querying a playlist. */
+  series_id?: string | null
+  /** Only selected when querying a playlist. */
+  series_best_of?: number | null
+  /** Only selected when querying a playlist. */
+  series_hidden?: number
+  /** Only selected when querying a playlist. */
+  series_play_all?: number
+  /** Only selected when querying a playlist. */
+  series_no_set_length?: number
+  server_replay_id: string | null
+  server_replay_hash: string | null
 }
 
 interface DbPlayerRow {
@@ -67,6 +89,16 @@ export class ReplayDb {
   private readonly getIdByPathStmt: Statement
   private readonly insertReplayStmt: Statement
   private readonly updateReplayByIdStmt: Statement
+  private readonly insertRemoteReplayStmt: Statement
+  private readonly findRemoteReplayStmt: Statement
+  private readonly movePlaylistEntriesStmt: Statement
+  private readonly keepBookmarkStmt: Statement
+  private readonly deleteUnusedRemoteReplaysStmt: Statement
+  private readonly setEntrySeriesStmt: Statement
+  private readonly getEntrySeriesStmt: Statement
+  private readonly showSeriesResultsStmt: Statement
+  private readonly getHiddenEntriesStmt: Statement
+  private readonly setServerReplayStmt: Statement
   private readonly insertPlayerStmt: Statement
   private readonly deleteReplayByIdStmt: Statement
   private readonly deletePlayersByReplayIdStmt: Statement
@@ -86,11 +118,26 @@ export class ReplayDb {
   private readonly deletePlaylistEntryStmt: Statement
   private readonly updateEntryPositionStmt: Statement
   private readonly getPlaylistsForReplayStmt: Statement
+  private readonly getPlaylistsHoldingAllStmt: Statement
+  private readonly listPlaylistSharesStmt: Statement
+  private readonly getPlaylistGamesStmt: Statement
+  private readonly insertPlaylistShareStmt: Statement
+  private readonly updatePlaylistShareStmt: Statement
+  private readonly deletePlaylistShareStmt: Statement
 
   private readonly upsertTxn: (record: IndexedReplay) => void
   private readonly deleteTxn: (paths: string[]) => void
   private readonly setBookmarkedTxn: (replayIds: number[], bookmarked: boolean) => number[]
-  private readonly addToPlaylistTxn: (playlistId: number, replayIds: number[]) => number[]
+  private readonly addToPlaylistTxn: (
+    playlistId: number,
+    replayIds: number[],
+    fromPlaylistId?: number,
+  ) => number[]
+  private readonly addGamesToPlaylistTxn: (
+    playlistId: number,
+    games: ReadonlyArray<RemoteReplayGame>,
+    series?: PlaylistSeriesInfo,
+  ) => number[]
   private readonly removeFromPlaylistTxn: (playlistId: number, replayIds: number[]) => void
   private readonly movePlaylistEntryTxn: (
     playlistId: number,
@@ -129,6 +176,53 @@ export class ReplayDb {
         matchup = ?
       WHERE id = ?
     `)
+    this.insertRemoteReplayStmt = this.db.prepare(`
+      INSERT INTO replays (
+        path, game_time, map_name, game_type, duration_frames, sb_game_id, team_size, matchup,
+        is_remote
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `)
+    this.findRemoteReplayStmt = this.db.prepare(
+      'SELECT id, bookmarked_at FROM replays WHERE sb_game_id = ? AND is_remote = 1',
+    )
+    this.movePlaylistEntriesStmt = this.db.prepare(
+      'UPDATE OR IGNORE playlist_entries SET replay_id = ? WHERE replay_id = ?',
+    )
+    this.keepBookmarkStmt = this.db.prepare(
+      'UPDATE replays SET bookmarked_at = COALESCE(bookmarked_at, ?) WHERE id = ?',
+    )
+    this.deleteUnusedRemoteReplaysStmt = this.db.prepare(`
+      DELETE FROM replays
+      WHERE is_remote = 1 AND bookmarked_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM playlist_entries pe WHERE pe.replay_id = replays.id)
+    `)
+    this.setEntrySeriesStmt = this.db.prepare(`
+      UPDATE playlist_entries
+      SET series_id = ?, series_best_of = ?, series_play_all = ?, series_no_set_length = ?,
+        series_hidden = ?
+      WHERE playlist_id = ? AND replay_id = ?
+    `)
+    this.getEntrySeriesStmt = this.db.prepare(`
+      SELECT replay_id AS replayId, series_id AS seriesId, series_best_of AS bestOf,
+        series_play_all AS playAll, series_no_set_length AS noSetLength, series_hidden AS hidden
+      FROM playlist_entries
+      WHERE playlist_id = ? AND series_id IS NOT NULL
+    `)
+    this.showSeriesResultsStmt = this.db.prepare(
+      'UPDATE playlist_entries SET series_hidden = 0 WHERE playlist_id = ? AND series_id = ?',
+    )
+    this.getHiddenEntriesStmt = this.db.prepare(`
+      SELECT r.*, pe.series_id, pe.series_best_of, pe.series_play_all, pe.series_no_set_length,
+        pe.series_hidden
+      FROM playlist_entries pe
+      INNER JOIN replays r ON r.id = pe.replay_id
+      WHERE pe.playlist_id = ? AND pe.series_hidden = 1
+      ORDER BY pe.position
+    `)
+    this.setServerReplayStmt = this.db.prepare(`
+      UPDATE replays SET server_replay_id = ?, server_replay_hash = ?
+      WHERE sb_game_id = ? AND is_remote = 1
+    `)
     this.insertPlayerStmt = this.db.prepare(`
       INSERT INTO replay_players (replay_id, slot, team, name, race, is_computer, sb_user_id)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -152,11 +246,13 @@ export class ReplayDb {
       'SELECT COUNT(*) AS count FROM replays WHERE bookmarked_at IS NOT NULL',
     )
     this.findReplayIdByGameIdStmt = this.db.prepare(
-      'SELECT id FROM replays WHERE sb_game_id = ? ORDER BY parse_error ASC, id ASC LIMIT 1',
+      `SELECT id FROM replays WHERE sb_game_id = ? AND is_remote = 0
+       ORDER BY parse_error ASC, id ASC LIMIT 1`,
     )
 
     this.listPlaylistsStmt = this.db.prepare(`
-      SELECT p.id, p.name, COUNT(pe.replay_id) AS count
+      SELECT p.id, p.name,
+        CASE WHEN MAX(pe.series_hidden) = 1 THEN NULL ELSE COUNT(pe.replay_id) END AS count
       FROM playlists p
       LEFT JOIN playlist_entries pe ON pe.playlist_id = p.id
       GROUP BY p.id
@@ -192,6 +288,38 @@ export class ReplayDb {
       WHERE pe.replay_id = ?
       ORDER BY p.position
     `)
+    this.getPlaylistsHoldingAllStmt = this.db.prepare(`
+      WITH ids AS (SELECT DISTINCT value AS id FROM json_each(?))
+      SELECT pe.playlist_id AS id
+      FROM playlist_entries pe
+      INNER JOIN ids ON ids.id = pe.replay_id
+      GROUP BY pe.playlist_id
+      HAVING COUNT(*) = (SELECT COUNT(*) FROM ids)
+      ORDER BY pe.playlist_id
+    `)
+    this.listPlaylistSharesStmt = this.db.prepare(`
+      SELECT s.shared_id AS sharedId, s.synced_content AS syncedContent, p.id AS playlistId, p.name
+      FROM playlist_shares s
+      LEFT JOIN playlists p ON p.id = s.playlist_id
+      WHERE s.user_id = ?
+    `)
+    this.getPlaylistGamesStmt = this.db.prepare(`
+      SELECT r.sb_game_id AS gameId, pe.series_id AS seriesId, pe.series_best_of AS seriesBestOf,
+        pe.series_play_all AS seriesPlayAll, pe.series_no_set_length AS seriesNoSetLength
+      FROM playlist_entries pe
+      INNER JOIN replays r ON r.id = pe.replay_id
+      WHERE pe.playlist_id = ? AND r.sb_game_id IS NOT NULL AND r.parse_error = 0
+      ORDER BY pe.position
+    `)
+    this.insertPlaylistShareStmt = this.db.prepare(
+      'INSERT INTO playlist_shares (shared_id, playlist_id, user_id, synced_content) VALUES (?, ?, ?, ?)',
+    )
+    this.updatePlaylistShareStmt = this.db.prepare(
+      'UPDATE playlist_shares SET synced_content = ? WHERE shared_id = ?',
+    )
+    this.deletePlaylistShareStmt = this.db.prepare(
+      'DELETE FROM playlist_shares WHERE shared_id = ?',
+    )
 
     // Every write transaction here uses BEGIN IMMEDIATE (`.immediate`). The index file can be
     // open in several app instances at once (they all watch the same replay folders), and a
@@ -244,16 +372,10 @@ export class ReplayDb {
         id = Number(info.lastInsertRowid)
       }
 
-      for (const p of record.players) {
-        this.insertPlayerStmt.run(
-          id,
-          p.slot,
-          p.team,
-          p.name,
-          p.race,
-          p.isComputer ? 1 : 0,
-          p.sbUserId ?? null,
-        )
+      this.insertPlayers(id, record.players)
+
+      if (record.sbGameId !== undefined && !record.parseError) {
+        this.replaceRemoteReplay(record.sbGameId, id)
       }
     }).immediate
 
@@ -268,15 +390,17 @@ export class ReplayDb {
 
     this.setBookmarkedTxn = this.db.transaction((replayIds: number[], bookmarked: boolean) => {
       const now = Date.now()
-      return [...new Set(replayIds)].filter(replayId => {
+      const changed = [...new Set(replayIds)].filter(replayId => {
         const info = bookmarked
           ? this.bookmarkStmt.run(now, replayId)
           : this.unbookmarkStmt.run(replayId)
         return info.changes > 0
       })
+      this.deleteUnusedRemoteReplaysStmt.run()
+      return changed
     }).immediate
 
-    this.addToPlaylistTxn = this.db.transaction((playlistId: number, replayIds: number[]) => {
+    const addToPlaylist = (playlistId: number, replayIds: number[]) => {
       const existingIds = new Set(
         (this.getPlaylistEntryIdsStmt.all(playlistId) as Array<{ replay_id: number }>).map(
           row => row.replay_id,
@@ -297,7 +421,70 @@ export class ReplayDb {
         position++
       }
       return newIds
-    }).immediate
+    }
+    const getEntrySeries = (playlistId: number) =>
+      this.getEntrySeriesStmt.all(playlistId) as Array<{
+        replayId: number
+        seriesId: string
+        bestOf: number
+        playAll: number
+        noSetLength: number
+        hidden: number
+      }>
+    this.addToPlaylistTxn = this.db.transaction(
+      (playlistId: number, replayIds: number[], fromPlaylistId?: number) => {
+        const newIds = addToPlaylist(playlistId, replayIds)
+        if (fromPlaylistId === undefined) {
+          return newIds
+        }
+
+        const existingSeries = new Map(
+          getEntrySeries(playlistId).map(e => [e.seriesId, e.hidden] as const),
+        )
+        const copied = getEntrySeries(fromPlaylistId).filter(e => replayIds.includes(e.replayId))
+        for (const { replayId, seriesId, bestOf, playAll, noSetLength, hidden } of copied) {
+          // One game by itself isn't a series, unless it joins the others.
+          if (
+            existingSeries.has(seriesId) ||
+            copied.some(e => e.seriesId === seriesId && e.replayId !== replayId)
+          ) {
+            this.setEntrySeriesStmt.run(
+              seriesId,
+              bestOf,
+              playAll,
+              noSetLength,
+              existingSeries.get(seriesId) ?? hidden,
+              playlistId,
+              replayId,
+            )
+          }
+        }
+        return newIds
+      },
+    ).immediate
+
+    this.addGamesToPlaylistTxn = this.db.transaction(
+      (playlistId: number, games: ReadonlyArray<RemoteReplayGame>, series?: PlaylistSeriesInfo) => {
+        const replayIds = games.map(
+          game => this.findReplayIdByGameId(game.gameId) ?? this.ensureRemoteReplay(game),
+        )
+        const newIds = addToPlaylist(playlistId, replayIds)
+        if (series) {
+          for (const replayId of replayIds) {
+            this.setEntrySeriesStmt.run(
+              series.id,
+              series.bestOf,
+              series.playAll ? 1 : 0,
+              series.noSetLength ? 1 : 0,
+              series.isHidden ? 1 : 0,
+              playlistId,
+              replayId,
+            )
+          }
+        }
+        return newIds
+      },
+    ).immediate
 
     this.removeFromPlaylistTxn = this.db.transaction((playlistId: number, replayIds: number[]) => {
       for (const replayId of replayIds) {
@@ -310,6 +497,7 @@ export class ReplayDb {
       remainingIds.forEach((replayId, index) => {
         this.updateEntryPositionStmt.run(index, playlistId, replayId)
       })
+      this.deleteUnusedRemoteReplaysStmt.run()
     }).immediate
 
     this.movePlaylistEntryTxn = this.db.transaction(
@@ -443,6 +631,51 @@ export class ReplayDb {
           this.db.exec('UPDATE replays SET file_mtime = NULL WHERE parse_error = 1')
         }
 
+        if (version < 10) {
+          // Links to playlists shared through the server. A share outlives its playlist (with a null
+          // `playlist_id`) so that the link can still be removed from the server afterwards.
+          this.db.exec(`
+          CREATE TABLE playlist_shares (
+            shared_id TEXT PRIMARY KEY,
+            playlist_id INTEGER REFERENCES playlists (id) ON DELETE SET NULL,
+            user_id INTEGER NOT NULL,
+            synced_content TEXT NOT NULL,
+            UNIQUE (playlist_id, user_id)
+          );
+        `)
+        }
+
+        if (version < 11) {
+          // Playlists can hold ShieldBattery games whose replay isn't on this computer, and best-of
+          // series that games were added as.
+          this.db.exec(`
+          ALTER TABLE replays ADD COLUMN is_remote INTEGER NOT NULL DEFAULT 0;
+          CREATE UNIQUE INDEX idx_replays_remote_game ON replays (sb_game_id) WHERE is_remote = 1;
+
+          ALTER TABLE playlist_entries ADD COLUMN series_id TEXT;
+          ALTER TABLE playlist_entries ADD COLUMN series_best_of INTEGER;
+        `)
+        }
+
+        if (version < 12) {
+          // Series whose results the user doesn't want to see yet, and which replay the server has
+          // for games that aren't on this computer.
+          this.db.exec(`
+          ALTER TABLE playlist_entries ADD COLUMN series_hidden INTEGER NOT NULL DEFAULT 0;
+
+          ALTER TABLE replays ADD COLUMN server_replay_id TEXT;
+          ALTER TABLE replays ADD COLUMN server_replay_hash TEXT;
+        `)
+        }
+
+        if (version < 13) {
+          // How series that games were added to playlists as are played, beyond their length.
+          this.db.exec(`
+          ALTER TABLE playlist_entries ADD COLUMN series_play_all INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE playlist_entries ADD COLUMN series_no_set_length INTEGER NOT NULL DEFAULT 0;
+        `)
+        }
+
         if (version < SCHEMA_VERSION) {
           this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
         }
@@ -493,10 +726,70 @@ export class ReplayDb {
     backfillTxn()
   }
 
+  private insertPlayers(replayId: number, players: ReadonlyArray<ReplayLibraryPlayer>): void {
+    for (const p of players) {
+      this.insertPlayerStmt.run(
+        replayId,
+        p.slot,
+        p.team,
+        p.name,
+        p.race,
+        p.isComputer ? 1 : 0,
+        p.sbUserId ?? null,
+      )
+    }
+  }
+
+  /** Returns the id of the entry for a game whose replay isn't on this computer, adding it first. */
+  private ensureRemoteReplay(game: RemoteReplayGame): number {
+    const existing = this.findRemoteReplayStmt.get(game.gameId) as { id: number } | undefined
+    if (existing) {
+      if (game.serverReplay) {
+        this.setServerReplay(game.gameId, game.serverReplay)
+      }
+      return existing.id
+    }
+
+    const { teamSize, matchup } = deriveTeamLayout(game.players)
+    const info = this.insertRemoteReplayStmt.run(
+      `sb-game:${game.gameId}`,
+      game.gameTime,
+      game.mapName,
+      game.gameType,
+      game.durationFrames,
+      game.gameId,
+      teamSize,
+      matchup,
+    )
+    const id = Number(info.lastInsertRowid)
+    this.insertPlayers(id, game.players)
+    if (game.serverReplay) {
+      this.setServerReplay(game.gameId, game.serverReplay)
+    }
+    return id
+  }
+
+  /**
+   * Lets an indexed replay file take the place of the entry that its game had before there was a
+   * file, including in playlists.
+   */
+  private replaceRemoteReplay(gameId: string, replayId: number): void {
+    const remote = this.findRemoteReplayStmt.get(gameId) as
+      | { id: number; bookmarked_at: number | null }
+      | undefined
+    if (remote) {
+      this.movePlaylistEntriesStmt.run(replayId, remote.id)
+      this.keepBookmarkStmt.run(remote.bookmarked_at, replayId)
+      this.deleteReplayByIdStmt.run(remote.id)
+    }
+  }
+
   /** Returns the current index state keyed by file path, for reconciliation. */
   getExistingReplays(): Map<string, ExistingReplayInfo> {
     const rows = this.db
-      .prepare('SELECT id, path, file_mtime, file_size, content_hash FROM replays')
+      .prepare(
+        'SELECT id, path, file_mtime, file_size, content_hash FROM replays WHERE is_remote = 0',
+      )
       .all() as Array<
       Pick<DbReplayRow, 'id' | 'path' | 'file_mtime' | 'file_size' | 'content_hash'>
     >
@@ -531,12 +824,14 @@ export class ReplayDb {
 
   /** The paths of every indexed replay (including parse-error rows), in no particular order. */
   getAllPaths(): string[] {
-    return this.db.prepare('SELECT path FROM replays').pluck().all() as string[]
+    return this.db.prepare('SELECT path FROM replays WHERE is_remote = 0').pluck().all() as string[]
   }
 
   /** Number of replays currently in the index (including parse-error rows). */
   getTotalIndexed(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS count FROM replays').get() as { count: number }
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS count FROM replays WHERE is_remote = 0')
+      .get() as { count: number }
     return row.count
   }
 
@@ -554,7 +849,7 @@ export class ReplayDb {
     return this.setBookmarkedTxn(replayIds, bookmarked)
   }
 
-  /** The id of the indexed replay produced by a ShieldBattery game, if one has been indexed. */
+  /** The id of the replay file produced by a ShieldBattery game, if one has been indexed. */
   findReplayIdByGameId(gameId: string): number | undefined {
     const row = this.findReplayIdByGameIdStmt.get(gameId) as { id: number } | undefined
     return row?.id
@@ -568,7 +863,10 @@ export class ReplayDb {
 
   /** Lists the local playlists, ordered per their manual arrangement. */
   listPlaylists(): ReplayPlaylist[] {
-    return this.listPlaylistsStmt.all() as ReplayPlaylist[]
+    const rows = this.listPlaylistsStmt.all() as Array<
+      Omit<ReplayPlaylist, 'count'> & { count: number | null }
+    >
+    return rows.map(row => ({ ...row, count: row.count ?? undefined }))
   }
 
   /** Creates a new, empty playlist, appended after the existing ones. Returns its new id. */
@@ -586,14 +884,39 @@ export class ReplayDb {
   /** Deletes a playlist; its entries cascade. */
   deletePlaylist(id: number): void {
     this.deletePlaylistStmt.run(id)
+    this.deleteUnusedRemoteReplaysStmt.run()
   }
 
   /**
    * Appends replays to a playlist's manual order. Replays already in the playlist are left alone.
    * Returns the ids that were actually added (i.e. weren't already in the playlist).
    */
-  addToPlaylist(playlistId: number, replayIds: number[]): number[] {
-    return this.addToPlaylistTxn(playlistId, replayIds)
+  addToPlaylist(playlistId: number, replayIds: number[], fromPlaylistId?: number): number[] {
+    return this.addToPlaylistTxn(playlistId, replayIds, fromPlaylistId)
+  }
+
+  /**
+   * Appends ShieldBattery games to a playlist's manual order, whether or not their replays are on
+   * this computer. Games already in the playlist keep their place. If `series` is given, all of the
+   * games are put in that best-of series. Returns the ids of the replays that weren't in the
+   * playlist yet.
+   */
+  addGamesToPlaylist(
+    playlistId: number,
+    games: ReadonlyArray<RemoteReplayGame>,
+    series?: PlaylistSeriesInfo,
+  ): number[] {
+    return this.addGamesToPlaylistTxn(playlistId, games, series)
+  }
+
+  /** Stops hiding how a best-of series in a playlist went. */
+  showSeriesResults(playlistId: number, seriesId: string): void {
+    this.showSeriesResultsStmt.run(playlistId, seriesId)
+  }
+
+  /** Records which replay the server has for a game without a replay file. */
+  setServerReplay(gameId: string, { id, hash }: ServerReplay): void {
+    this.setServerReplayStmt.run(id, hash, gameId)
   }
 
   /** Removes replays from a playlist, closing the gap in the remaining manual order. */
@@ -611,6 +934,72 @@ export class ReplayDb {
     return this.getPlaylistsForReplayStmt.all(replayId) as Array<{ id: number; name: string }>
   }
 
+  /** Returns the ids of the playlists that have every one of the given replays in them. */
+  getPlaylistsHoldingAll(replayIds: ReadonlyArray<number>): number[] {
+    if (!replayIds.length) {
+      return []
+    }
+    return (
+      this.getPlaylistsHoldingAllStmt.all(JSON.stringify(replayIds)) as Array<{ id: number }>
+    ).map(row => row.id)
+  }
+
+  /** Lists the playlists a user has shared, including ones that have since been deleted locally. */
+  listPlaylistShares(userId: SbUserId): ReplayPlaylistShare[] {
+    const rows = this.listPlaylistSharesStmt.all(userId) as Array<{
+      sharedId: string
+      syncedContent: string
+      playlistId: number | null
+      name: string | null
+    }>
+    return rows.map(({ sharedId, syncedContent, playlistId, name }) => ({
+      sharedId,
+      syncedContent,
+      playlist: playlistId !== null ? this.getShareablePlaylist(playlistId, name!) : undefined,
+    }))
+  }
+
+  private getShareablePlaylist(id: number, name: string): ReplayPlaylistShare['playlist'] {
+    const games = (
+      this.getPlaylistGamesStmt.all(id) as Array<{
+        gameId: string
+        seriesId: string | null
+        seriesBestOf: number | null
+        seriesPlayAll: number
+        seriesNoSetLength: number
+      }>
+    ).map(row => ({
+      gameId: row.gameId,
+      series: toSeriesInfo({
+        id: row.seriesId,
+        bestOf: row.seriesBestOf,
+        playAll: row.seriesPlayAll,
+        noSetLength: row.seriesNoSetLength,
+      }),
+    }))
+    return { id, name, gameIds: games.map(g => g.gameId), series: collectPlaylistSeries(games) }
+  }
+
+  /** Records that a user shared a playlist, with the content that was sent to the server. */
+  addPlaylistShare(
+    sharedId: string,
+    playlistId: number,
+    userId: SbUserId,
+    syncedContent: string,
+  ): void {
+    this.insertPlaylistShareStmt.run(sharedId, playlistId, userId, syncedContent)
+  }
+
+  /** Records the content that was last sent to the server for a share. */
+  setPlaylistShareSynced(sharedId: string, syncedContent: string): void {
+    this.updatePlaylistShareStmt.run(syncedContent, sharedId)
+  }
+
+  /** Forgets a share, leaving its playlist alone. */
+  removePlaylistShare(sharedId: string): void {
+    this.deletePlaylistShareStmt.run(sharedId)
+  }
+
   /**
    * Runs a filtered query, returning the page of matching entries selected by `filters.offset`/
    * `filters.limit` (offset defaults to 0, an omitted limit returns everything), ordered per
@@ -619,7 +1008,7 @@ export class ReplayDb {
    * so a large library doesn't get fully materialized per query, and players are only loaded for
    * the rows in the requested page.
    */
-  query(filters: ReplayLibraryFilters): { entries: ReplayLibraryEntry[]; total: number } {
+  query(filters: ReplayLibraryFilters): ReplayLibraryQueryResult {
     const { sql, countSql, params } = buildReplaySqlQuery(filters)
     const offset = filters.offset ?? 0
 
@@ -627,10 +1016,19 @@ export class ReplayDb {
     const pageRows = this.db
       .prepare(`${sql} LIMIT ? OFFSET ?`)
       .all(...params, filters.limit ?? -1, offset) as DbReplayRow[]
-    const playersByReplay = this.getPlayersForReplayIds(pageRows.map(r => r.id))
-    const entries = pageRows.map(r => rowToEntry(r, playersByReplay.get(r.id) ?? []))
+    return {
+      entries: this.toEntries(pageRows),
+      total,
+      hiddenEntries:
+        filters.playlistId !== undefined
+          ? this.toEntries(this.getHiddenEntriesStmt.all(filters.playlistId) as DbReplayRow[])
+          : undefined,
+    }
+  }
 
-    return { entries, total }
+  private toEntries(rows: ReadonlyArray<DbReplayRow>): ReplayLibraryEntry[] {
+    const playersByReplay = this.getPlayersForReplayIds(rows.map(r => r.id))
+    return rows.map(r => rowToEntry(r, playersByReplay.get(r.id) ?? []))
   }
 
   close(): void {
@@ -670,6 +1068,33 @@ export class ReplayDb {
   }
 }
 
+/** Returns the series a playlist entry is in, from its columns, or `undefined` if it's in none. */
+function toSeriesInfo({
+  id,
+  bestOf,
+  playAll,
+  noSetLength,
+  hidden,
+}: {
+  id: string | null | undefined
+  bestOf: number | null | undefined
+  playAll?: number
+  noSetLength?: number
+  hidden?: number
+}): PlaylistSeriesInfo | undefined {
+  return id && bestOf
+    ? {
+        id,
+        ...toSeriesFormat({
+          bestOf,
+          ...(playAll ? { playAll: true } : {}),
+          ...(noSetLength ? { noSetLength: true } : {}),
+        }),
+        isHidden: hidden ? true : undefined,
+      }
+    : undefined
+}
+
 function rowToEntry(row: DbReplayRow, playerRows: DbPlayerRow[]): ReplayLibraryEntry {
   const players = playerRows.map<ReplayLibraryPlayer>(p => ({
     slot: p.slot ?? 0,
@@ -693,5 +1118,17 @@ function rowToEntry(row: DbReplayRow, playerRows: DbPlayerRow[]): ReplayLibraryE
     parseError: row.parse_error !== 0,
     players,
     bookmarkedAt: row.bookmarked_at ?? undefined,
+    isRemote: row.is_remote !== 0,
+    series: toSeriesInfo({
+      id: row.series_id,
+      bestOf: row.series_best_of,
+      playAll: row.series_play_all,
+      noSetLength: row.series_no_set_length,
+      hidden: row.series_hidden,
+    }),
+    serverReplay:
+      row.server_replay_id !== null && row.server_replay_hash !== null
+        ? { id: row.server_replay_id, hash: row.server_replay_hash }
+        : undefined,
   }
 }

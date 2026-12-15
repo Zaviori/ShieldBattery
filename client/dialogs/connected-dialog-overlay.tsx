@@ -159,8 +159,14 @@ const PrivacyPolicyDialog = React.lazy(async () => ({
 const TermsOfServiceDialog = React.lazy(async () => ({
   default: (await import('../policies/policy-displays')).TermsOfServiceDialog,
 }))
+const AddToPlaylistDialog = React.lazy(async () => ({
+  default: (await import('../shared-playlists/add-to-playlist-dialog')).AddToPlaylistDialog,
+}))
 const CreatePlaylistDialog = React.lazy(async () => ({
   default: (await import('../replays/playlist-dialogs')).CreatePlaylistDialog,
+}))
+const SaveHiddenSeriesDialog = React.lazy(async () => ({
+  default: (await import('../replays/save-hidden-series-dialog')).SaveHiddenSeriesDialog,
 }))
 const DeletePlaylistDialog = React.lazy(async () => ({
   default: (await import('../replays/playlist-dialogs')).DeletePlaylistDialog,
@@ -170,6 +176,12 @@ const DiscordActivityPromptDialog = React.lazy(async () => ({
 }))
 const RenamePlaylistDialog = React.lazy(async () => ({
   default: (await import('../replays/playlist-dialogs')).RenamePlaylistDialog,
+}))
+const ReportPlaylistDialog = React.lazy(async () => ({
+  default: (await import('../shared-playlists/report-playlist-dialog')).ReportPlaylistDialog,
+}))
+const SharePlaylistDialog = React.lazy(async () => ({
+  default: (await import('../shared-playlists/share-playlist-dialog')).SharePlaylistDialog,
 }))
 const ReplayInfoDialog = React.lazy(async () => ({
   default: (await import('../replays/replay-info-display')).ReplayInfoDialog,
@@ -277,8 +289,12 @@ function getDialog(dialogType: DialogType): {
       return { component: ChannelUserPermissionsDialog }
     case DialogType.ChatCommandHelp:
       return { component: ChatCommandHelpDialog }
+    case DialogType.AddToPlaylist:
+      return { component: AddToPlaylistDialog }
     case DialogType.CreatePlaylist:
       return { component: CreatePlaylistDialog }
+    case DialogType.SaveHiddenSeries:
+      return { component: SaveHiddenSeriesDialog }
     case DialogType.DeleteAccount:
       return { component: DeleteAccountDialog }
     case DialogType.DeletePlaylist:
@@ -361,6 +377,10 @@ function getDialog(dialogType: DialogType): {
       return { component: ResolveGameResultsDialog }
     case DialogType.Rules:
       return { component: RulesDialog }
+    case DialogType.ReportPlaylist:
+      return { component: ReportPlaylistDialog }
+    case DialogType.SharePlaylist:
+      return { component: SharePlaylistDialog }
     case DialogType.Simple:
       return { component: SimpleDialog }
     case DialogType.ShieldBatteryHealth:

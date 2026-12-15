@@ -11,6 +11,7 @@ import { GameDeepLink } from './deep-links'
 import { DiscordActivity } from './discord-presence'
 import { GameServerRegion, GameServerRegionLatencies } from './game-server-regions'
 import { BattleNetLaunchFailure } from './games/battle-net-launch'
+import { PlaylistSeriesInfo } from './games/best-of'
 import { GameDebugInputEvent, GameDebugScreenshot, GameDebugState } from './games/game-debug'
 import { GameLaunchConfig } from './games/game-launch-config'
 import { ReportedGameStatus } from './games/game-status'
@@ -20,13 +21,16 @@ import { SbLobbyId } from './lobbies/sb-lobby-id'
 import { MapDownloadOutcome, MapExtension } from './maps'
 import { ReplayChat } from './replays'
 import {
+  RemoteReplayGame,
   ReplayBackfillProgress,
-  ReplayLibraryEntry,
   ReplayLibraryFilters,
   ReplayLibraryFolderListing,
+  ReplayLibraryQueryResult,
   ReplayLibraryStatus,
   ReplayPlaylist,
+  ReplayPlaylistShare,
   ReplayTrashResult,
+  ServerReplay,
 } from './replays-library'
 import {
   BlizzardScrSettings,
@@ -317,9 +321,7 @@ interface IpcInvokeables {
    * `filters.limit`, ordered per `filters.sort` (newest-first by default), plus `total`, the
    * number of matches across all pages.
    */
-  replayLibraryQuery: (
-    filters: ReplayLibraryFilters,
-  ) => Promise<{ entries: ReplayLibraryEntry[]; total: number }>
+  replayLibraryQuery: (filters: ReplayLibraryFilters) => Promise<ReplayLibraryQueryResult>
   /** Current status of the replay index (total indexed, backfill progress, watched folder). */
   replayLibraryStatus: () => Promise<ReplayLibraryStatus>
   /**
@@ -342,9 +344,31 @@ interface IpcInvokeables {
   replayLibraryDeletePlaylist: (id: number) => Promise<void>
   /**
    * Appends replays to a playlist (already-present replays are left where they are). Resolves to
-   * the ids that were actually added.
+   * the ids that were actually added. If they're copied from another playlist (`fromPlaylistId`),
+   * replays of the same best-of series there stay together as a series.
    */
-  replayLibraryAddToPlaylist: (playlistId: number, replayIds: number[]) => Promise<number[]>
+  replayLibraryAddToPlaylist: (
+    playlistId: number,
+    replayIds: number[],
+    fromPlaylistId?: number,
+  ) => Promise<number[]>
+  /**
+   * Appends ShieldBattery games to a playlist, without needing their replays. Games that are in it
+   * already stay where they are. If `series` is given, the games are put in that best-of series.
+   * Returns the ids of the replays that weren't in the playlist yet.
+   */
+  replayLibraryAddGamesToPlaylist: (
+    playlistId: number,
+    games: RemoteReplayGame[],
+    series?: PlaylistSeriesInfo,
+  ) => Promise<number[]>
+  /** Stops hiding how a best-of series in a playlist went. */
+  replayLibraryShowSeriesResults: (playlistId: number, seriesId: string) => Promise<void>
+  /**
+   * Records which replay the server has for a game that's in playlists without a replay file, so that
+   * it can be found among the downloaded replays without asking the server.
+   */
+  replayLibrarySetServerReplay: (gameId: string, replay: ServerReplay) => Promise<void>
   /** Removes replays from a playlist, closing the gap in the remaining manual order. */
   replayLibraryRemoveFromPlaylist: (playlistId: number, replayIds: number[]) => Promise<void>
   /** Moves a replay to `toIndex` (clamped) within a playlist's manual order. */
@@ -357,6 +381,21 @@ interface IpcInvokeables {
   replayLibraryGetPlaylistsForReplay: (
     replayId: number,
   ) => Promise<Array<{ id: number; name: string }>>
+  /** Returns the ids of the playlists that have every one of the given replays in them. */
+  replayLibraryGetPlaylistsHoldingAll: (replayIds: number[]) => Promise<number[]>
+  /** Lists the playlists a user has shared, including ones that have since been deleted locally. */
+  replayLibraryListPlaylistShares: (userId: SbUserId) => Promise<ReplayPlaylistShare[]>
+  /** Records that a user shared a playlist, with the content that was sent to the server. */
+  replayLibraryAddPlaylistShare: (
+    sharedId: string,
+    playlistId: number,
+    userId: SbUserId,
+    syncedContent: string,
+  ) => Promise<void>
+  /** Records the content that was last sent to the server for a share. */
+  replayLibrarySetPlaylistShareSynced: (sharedId: string, syncedContent: string) => Promise<void>
+  /** Forgets a share, leaving its playlist alone. */
+  replayLibraryRemovePlaylistShare: (sharedId: string) => Promise<void>
   /** Finds the indexed replay produced by a ShieldBattery game, if one has been indexed. */
   replayLibraryFindByGameId: (gameId: string) => Promise<number | undefined>
   /**

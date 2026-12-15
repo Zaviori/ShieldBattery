@@ -84,6 +84,9 @@ const PlayRoot = React.lazy(async () => ({
 const ReplaysRoot = React.lazy(async () => ({
   default: (await import('./replays/replays-root')).ReplaysRoot,
 }))
+const SharedPlaylistRoute = React.lazy(async () => ({
+  default: (await import('./shared-playlists/shared-playlist-page')).SharedPlaylistRoute,
+}))
 const ProfileRouteComponent = React.lazy(async () => ({
   default: (await import('./users/route')).ProfileRouteComponent,
 }))
@@ -134,6 +137,7 @@ export function AppRoutes({
       <Route path='/news/:id/*?' component={NewsPostPage} />
       <Route path='/news' component={NewsArchivePage} />
       <Route path='/play/*?' component={PlayRoot} />
+      <Route path='/playlists/*?' component={SharedPlaylistRoute} />
       <Route path='/replays/*?' component={ReplaysRoot} />
       <Route path={RULES_PATH} component={RulesPage} />
       <Route path='/static-news/:id' component={StaticNewsRedirect} />

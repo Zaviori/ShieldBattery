@@ -46,6 +46,7 @@ import { useNow } from '../react/date-hooks'
 import { useImmerState, useStableCallback } from '../react/state-hooks'
 import { useAppDispatch, useAppSelector } from '../redux-hooks'
 import { SearchInput } from '../search/search-input'
+import { LeagueBookmarkButton } from '../shared-playlists/league-bookmark-button'
 import { useSnackbarController } from '../snackbars/snackbar-overlay'
 import { getRaceColor } from '../styles/colors'
 import { FlexSpacer } from '../styles/flex-spacer'
@@ -471,6 +472,7 @@ export function LeagueDetails({ id, subPage, container }: LeagueDetailsProps) {
             )}
           </Tabs>
           <MembershipActions>
+            <LeagueBookmarkButton leagueId={id} />
             {(isJoinable || selfLeagueUser) && (!isFetching || selfLeagueUser) ? (
               <FilledButton
                 label={joinButtonLabel}

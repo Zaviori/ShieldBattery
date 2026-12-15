@@ -80,6 +80,33 @@ export async function createGameRecord(
 }
 
 /**
+ * Returns the `GameRecord`s for the specified IDs, in the order the IDs were given. IDs without a
+ * game are left out.
+ */
+export async function getGameRecords(
+  gameIds: ReadonlyArray<string>,
+  withClient?: DbClient,
+): Promise<GameRecord[]> {
+  if (!gameIds.length) {
+    return []
+  }
+
+  const { client, done } = await db(withClient)
+  try {
+    const result = await client.query<DbGameRecord>(sql`
+      SELECT id, start_time, map_id, config, disputable, dispute_requested, dispute_reviewed,
+        game_length, results, selected_matchup, assigned_matchup, canceled_at, cancellation_reason,
+        manually_resolved_at IS NOT NULL AS manually_resolved
+      FROM games
+      WHERE id = ANY(${gameIds})
+      ORDER BY array_position(${gameIds}::uuid[], id)`)
+    return result.rows.map(r => convertFromDb(r))
+  } finally {
+    done()
+  }
+}
+
+/**
  * Returns a `GameRecord` for the specificied ID, or `undefined` if one could not be found.
  */
 export async function getGameRecord(
@@ -842,9 +869,10 @@ const LISTED_LOBBY_VISIBILITY: LobbyVisibility = 'listed'
  * Builds the games-list `source` filter's WHERE clause: `Ranked` restricts to matchmaking games,
  * `Custom` restricts to public lobby games (`gameSourceExtra.visibility === 'listed'`), and `All`
  * (or an absent filter) includes both. An unlisted lobby game, or one predating the visibility
- * field (neither carries `'listed'`), never matches the `Custom` branch.
+ * field (neither carries `'listed'`), never matches the `Custom` branch. The clause expects the
+ * `games` table to be aliased as `g`.
  */
-function getGameSourceWhereClause(source: GameSourceFilter | undefined): SqlTemplate {
+export function getGameSourceWhereClause(source: GameSourceFilter | undefined): SqlTemplate {
   const rankedClause = sql`g.config->>'gameSource' = ${GameSource.Matchmaking}`
   const customClause = sql`
     g.config->>'gameSource' = ${GameSource.Lobby}

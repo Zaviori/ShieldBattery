@@ -5,6 +5,7 @@ import ChatService from '../chat/chat-service'
 import { deleteInviteLinksOfDeletedAccounts } from '../chat/invite-link-models'
 import logger from '../logging/logger'
 import NotificationService from '../notifications/notification-service'
+import { deleteSharedPlaylistsOfDeletedAccounts } from '../shared-playlists/shared-playlist-models'
 import WhisperService from '../whispers/whisper-service'
 import { UserRelationshipService } from './user-relationship-service'
 
@@ -31,15 +32,17 @@ export interface DeletedAccountSweepCounts {
   friendRequestNotifications: number
   /** How many whisper sessions of, or with, deleted accounts were closed. */
   whisperSessions: number
+  /** How many shared replay playlists created by deleted accounts were removed. */
+  sharedPlaylists: number
 }
 
 /**
  * Removes deleted accounts from the places other users see them: channels (and the invite links
- * into them), friends lists (and friend request notifications) and whisper lists. Each step looks
- * for every deleted account still present there, rather than tracking which accounts were handled
- * already, so a run that failed partway is finished by the next one, and a step added later also
- * covers accounts that were deleted before it existed. A step that fails is logged and doesn't keep
- * the others from running.
+ * into them), friends lists (and friend request notifications), whisper lists and shared replay
+ * playlists. Each step looks for every deleted account still present there, rather than tracking
+ * which accounts were handled already, so a run that failed partway is finished by the next one,
+ * and a step added later also covers accounts that were deleted before it existed. A step that
+ * fails is logged and doesn't keep the others from running.
  */
 @singleton()
 export class DeletedAccountCleanup {
@@ -57,6 +60,7 @@ export class DeletedAccountCleanup {
       relationships: 0,
       friendRequestNotifications: 0,
       whisperSessions: 0,
+      sharedPlaylists: 0,
     }
 
     try {
@@ -105,6 +109,14 @@ export class DeletedAccountCleanup {
     } catch (err) {
       failuresTotalMetric.labels('whispers').inc()
       logger.error({ err }, 'failed to close whisper sessions of deleted accounts')
+    }
+
+    try {
+      counts.sharedPlaylists = await deleteSharedPlaylistsOfDeletedAccounts()
+      removalsTotalMetric.labels('shared_playlist').inc(counts.sharedPlaylists)
+    } catch (err) {
+      failuresTotalMetric.labels('shared_playlists').inc()
+      logger.error({ err }, 'failed to remove shared playlists of deleted accounts')
     }
 
     return counts

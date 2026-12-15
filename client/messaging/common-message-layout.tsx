@@ -30,6 +30,7 @@ import {
 import { Tooltip } from '../material/tooltip'
 import { ExternalLink } from '../navigation/external-link'
 import { useIsNavigationAvailable } from '../navigation/navigation-available'
+import { playlistIdFromMessageLink, PlaylistLinkChip } from '../shared-playlists/playlist-link-chip'
 import { labelMedium, labelSmall, titleSmall } from '../styles/typography'
 import { ConnectedUsername } from '../users/connected-username'
 import { StaffBadgedAvatar } from '../users/staff-badge'
@@ -387,8 +388,11 @@ export function parseMessageText(
       }
 
       const messageLink = messageLinkFromHref(match.text)
+      const playlistId = playlistIdFromMessageLink(match.text)
       if (messageLink) {
         nodes.push(<MessageLinkChip key={match.index} href={match.text} target={messageLink} />)
+      } else if (playlistId !== undefined) {
+        nodes.push(<PlaylistLinkChip key={match.index} href={match.text} playlistId={playlistId} />)
       } else {
         nodes.push(
           <ExternalLink key={match.index} href={match.text}>

@@ -14,17 +14,21 @@ import { ResultsSubPage } from '../../common/games/results-sub-page'
 import { TypedIpcRenderer } from '../../common/ipc'
 import { apiUrl, urlPath } from '../../common/urls'
 import { SbUserId } from '../../common/users/sb-user-id'
-import { ThunkAction } from '../dispatch-registry'
+import type { ReduxAction } from '../action-types'
+import { DispatchFunction, ThunkAction } from '../dispatch-registry'
 import logger from '../logging/logger'
 import { push } from '../navigation/routing'
 import { abortableThunk, RequestHandlingSpec } from '../network/abortable-thunk'
 import { clientId } from '../network/client-id'
 import { encodeBodyAsParams, fetchJson } from '../network/fetch'
 import { RequestCoalescer } from '../network/request-coalescer'
-import { ensureReplayCached, startReplay } from '../replays/action-creators'
+import { ensureReplayCached, saveReplayToLibrary, startReplay } from '../replays/action-creators'
 import { buildChatTranscript, ChatTranscript, ChatTranscriptReplay } from './chat-transcript'
 import { buildGameListSearchParams } from './game-filter-url'
 import { toRouteGameId } from './route-game-id'
+
+/** The query string that makes a game's results page start out with the results hidden. */
+export const HIDE_RESULTS_SEARCH = '?hide-results'
 
 export function getGameResultsUrl(gameId: string, asPostGame?: boolean, tab?: ResultsSubPage) {
   const routeId = toRouteGameId(gameId)
@@ -70,6 +74,11 @@ export function navigateToGameResults(
   transitionFn = push,
 ) {
   transitionFn(getGameResultsUrl(gameId, asPostGame, tab))
+}
+
+/** Navigates to a game's results page, which keeps the results hidden until the user asks for them. */
+export function navigateToHiddenGameResults(gameId: string) {
+  push(getGameResultsUrl(gameId) + HIDE_RESULTS_SEARCH)
 }
 
 const ipcRenderer = new TypedIpcRenderer()
@@ -182,32 +191,107 @@ export function unsubscribeFromGame(gameId: string): ThunkAction {
 }
 
 /**
- * Starts watching a game's replay, downloading it into the local replay cache first if it isn't
- * there. A download refetches the game for the replay's URL rather than using `replayInfo`'s:
+ * Refetches a game and returns its replay, throwing if it has none. This is for the replay's URL:
  * download URLs are signed to expire, so one fetched earlier in a long session may no longer work.
  */
+async function fetchGameReplay(
+  gameId: string,
+  dispatch: DispatchFunction<ReduxAction>,
+  signal?: AbortSignal,
+): Promise<GameReplayInfo> {
+  const response = await fetchJson<GetGameResponse>(apiUrl`games/${gameId}`, { signal })
+  dispatch({ type: '@games/getGameRecord', payload: response })
+  if (!response.replay) {
+    throw new Error(`Game ${gameId} no longer has a replay available`)
+  }
+  return response.replay
+}
+
+/**
+ * Downloads a replay into the local replay cache if it isn't there, and lets the replay library
+ * know, so that it can be watched from there without a connection. Returns the replay's path.
+ */
+async function cacheGameReplay(
+  replay: GameReplayInfo,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const path = await ensureReplayCached(replay, signal)
+  ipcRenderer
+    .invoke('replayLibrarySetServerReplay', replay.gameId, { id: replay.id, hash: replay.hash })
+    ?.catch(err => {
+      logger.error(`Error recording a downloaded replay: ${getErrorStack(err)}`)
+    })
+  return path
+}
+
+/**
+ * Calls `fn` for every game even if it fails for some of them, and throws the first error
+ * afterwards.
+ */
+async function forEachGame(
+  gameIds: ReadonlyArray<string>,
+  fn: (gameId: string) => Promise<unknown>,
+): Promise<void> {
+  const results = await Promise.allSettled(gameIds.map(fn))
+  const failed = results.find(r => r.status === 'rejected')
+  if (failed) {
+    throw failed.reason
+  }
+}
+
+/** Downloads games' replays into the local replay cache, to be watched later. */
+export function downloadGameReplays(
+  gameIds: ReadonlyArray<string>,
+  spec: RequestHandlingSpec,
+): ThunkAction {
+  return abortableThunk(spec, dispatch =>
+    forEachGame(gameIds, async gameId => {
+      await cacheGameReplay(await fetchGameReplay(gameId, dispatch, spec.signal), spec.signal)
+      recordReplayView(gameId, 'download')
+    }),
+  )
+}
+
+/** Saves games' replays into the user's replay folder. */
+export function saveGameReplays(
+  gameIds: ReadonlyArray<string>,
+  spec: RequestHandlingSpec,
+): ThunkAction {
+  return abortableThunk(spec, dispatch =>
+    forEachGame(gameIds, async gameId => {
+      const replay = await fetchGameReplay(gameId, dispatch, spec.signal)
+      await new Promise<unknown>((resolve, reject) => {
+        dispatch(
+          saveReplayToLibrary(
+            replay,
+            { kind: 'library' },
+            { signal: spec.signal, onSuccess: resolve, onError: reject },
+          ),
+        )
+      })
+      recordReplayView(gameId, 'download')
+    }),
+  )
+}
+
+/**
+ * Starts watching a game's replay, downloading it into the local replay cache first if it isn't
+ * there. `replayInfo` can be left `undefined` if the game hasn't been fetched yet.
+ */
 export function watchGameReplay(
-  replayInfo: Pick<GameReplayInfo, 'id' | 'hash'>,
+  replayInfo: Pick<GameReplayInfo, 'id' | 'hash'> | undefined,
   gameId: string,
   spec: RequestHandlingSpec,
 ): ThunkAction {
   return abortableThunk(spec, async dispatch => {
     recordReplayView(gameId, 'watch')
 
-    let path: string | null | undefined = await ipcRenderer.invoke(
-      'replayStoreGetPath',
-      replayInfo.id,
-      replayInfo.hash,
-    )
+    let path: string | null | undefined = replayInfo
+      ? await ipcRenderer.invoke('replayStoreGetPath', replayInfo.id, replayInfo.hash)
+      : undefined
     if (!path) {
-      const response = await fetchJson<GetGameResponse>(apiUrl`games/${gameId}`, {
-        signal: spec.signal,
-      })
-      dispatch({ type: '@games/getGameRecord', payload: response })
-      if (!response.replay) {
-        throw new Error(`Game ${gameId} no longer has a replay available`)
-      }
-      path = await ensureReplayCached(response.replay, spec.signal)
+      const replay = await fetchGameReplay(gameId, dispatch, spec.signal)
+      path = await cacheGameReplay(replay, spec.signal)
     }
 
     if (path) {

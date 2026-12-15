@@ -3,18 +3,26 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import styled, { css, keyframes } from 'styled-components'
 import { ReplayBackfillProgress, ReplayPlaylist } from '../../common/replays-library'
+import { SharedPlaylistJson } from '../../common/shared-playlists'
 import { openDialog } from '../dialogs/action-creators'
 import { DialogType } from '../dialogs/dialog-type'
 import { useBreakpoint } from '../dom/dimension-hooks'
+import { useContextMenu } from '../dom/use-context-menu'
 import { MaterialIcon } from '../icons/material/material-icon'
 import { IconButton } from '../material/button'
 import { DestructiveMenuItem, MenuItem } from '../material/menu/item'
 import { MenuList } from '../material/menu/menu'
 import { OriginX, Popover, usePopoverController, useRefAnchorPosition } from '../material/popover'
 import { Tooltip } from '../material/tooltip'
+import { push } from '../navigation/routing'
 import { useAppDispatch } from '../redux-hooks'
+import {
+  useBookmarkedPlaylists,
+  useLoadBookmarkedPlaylists,
+} from '../shared-playlists/bookmarked-playlists'
+import { SharedPlaylistMenu } from '../shared-playlists/shared-playlist-menu'
 import { bodyMedium, labelMedium, singleLine } from '../styles/typography'
-import { LibraryView } from './replay-library-urls'
+import { BROWSE_PLAYLISTS_PATH, getBrowsePlaylistPath, LibraryView } from './replay-library-urls'
 
 // The width at which the rail collapses to an icon-only strip, keyed to the ancestor
 // `replay-library-body` container's inline-size (set up in replay-library.tsx). This mirrors the
@@ -326,6 +334,32 @@ function PlaylistRailItem({
               )
             }}
           />
+          <MenuItem
+            icon={<MaterialIcon icon='article' />}
+            text={t('replays.library.rail.editPlaylistPage', 'Write or edit page')}
+            onClick={() => {
+              closeMenu()
+              dispatch(
+                openDialog({
+                  type: DialogType.SharePlaylist,
+                  initData: { playlistId: playlist.id, name: playlist.name, writePage: true },
+                }),
+              )
+            }}
+          />
+          <MenuItem
+            icon={<MaterialIcon icon='share' />}
+            text={t('replays.library.rail.sharePlaylist', 'Share or make public')}
+            onClick={() => {
+              closeMenu()
+              dispatch(
+                openDialog({
+                  type: DialogType.SharePlaylist,
+                  initData: { playlistId: playlist.id, name: playlist.name },
+                }),
+              )
+            }}
+          />
           <DestructiveMenuItem
             icon={<MaterialIcon icon='delete' />}
             text={t('common.actions.delete', 'Delete')}
@@ -340,6 +374,38 @@ function PlaylistRailItem({
             }}
           />
         </MenuList>
+      </Popover>
+    </>
+  )
+}
+
+function BookmarkedPlaylistRailItem({
+  playlist,
+  selected,
+  collapsed,
+}: {
+  playlist: SharedPlaylistJson
+  selected: boolean
+  collapsed: boolean
+}) {
+  const { onContextMenu, contextMenuPopoverProps } = useContextMenu()
+
+  return (
+    <>
+      <RailItem
+        icon='playlist_play'
+        label={playlist.name}
+        selected={selected}
+        collapsed={collapsed}
+        onClick={() => push(getBrowsePlaylistPath(playlist.id))}
+        onContextMenu={onContextMenu}
+      />
+      <Popover {...contextMenuPopoverProps}>
+        <SharedPlaylistMenu
+          playlist={playlist}
+          isOpen={selected}
+          onDismiss={contextMenuPopoverProps.onDismiss}
+        />
       </Popover>
     </>
   )
@@ -439,7 +505,10 @@ export function BackfillProgressBar({ backfill }: { backfill: ReplayBackfillProg
 }
 
 export interface ReplayLibraryRailProps {
-  view: LibraryView
+  /** The library view being shown, or `undefined` while browsing public playlists instead. */
+  view: LibraryView | undefined
+  /** The id of the shared playlist being shown, if any. Only used while `view` is `undefined`. */
+  sharedPlaylistId?: string
   totalIndexed: number
   bookmarkedCount: number
   /** Backfill progress to surface beneath the library counts, or undefined to hide it. */
@@ -448,9 +517,13 @@ export interface ReplayLibraryRailProps {
   onSelectView: (view: LibraryView) => void
 }
 
-/** The left library rail: All replays/Bookmarked/Folders, and the user's playlists. */
+/**
+ * The left library rail: All replays/Bookmarked/Folders, the user's playlists, and the shared
+ * playlists they bookmarked.
+ */
 export function ReplayLibraryRail({
   view,
+  sharedPlaylistId,
   totalIndexed,
   bookmarkedCount,
   backfill,
@@ -459,6 +532,10 @@ export function ReplayLibraryRail({
 }: ReplayLibraryRailProps) {
   const { t } = useTranslation()
   const dispatch = useAppDispatch()
+  useLoadBookmarkedPlaylists()
+  const bookmarkedPlaylists = useBookmarkedPlaylists() ?? []
+  const openBookmarkedId =
+    view === undefined ? bookmarkedPlaylists.find(p => p.id === sharedPlaylistId)?.id : undefined
   // Observes the rail's own rendered width so JS behavior (tooltips) follows the same collapse
   // point as the CSS container query on `RailRoot`, without hardcoding the page-body breakpoint
   // here too.
@@ -475,7 +552,7 @@ export function ReplayLibraryRail({
           icon='movie'
           label={t('replays.library.rail.allReplays', 'All replays')}
           count={totalIndexed}
-          selected={view.kind === 'all'}
+          selected={view?.kind === 'all'}
           collapsed={collapsed}
           onClick={() => onSelectView({ kind: 'all' })}
         />
@@ -483,14 +560,14 @@ export function ReplayLibraryRail({
           icon='bookmark'
           label={t('replays.library.rail.bookmarked', 'Bookmarked')}
           count={bookmarkedCount}
-          selected={view.kind === 'bookmarked'}
+          selected={view?.kind === 'bookmarked'}
           collapsed={collapsed}
           onClick={() => onSelectView({ kind: 'bookmarked' })}
         />
         <RailItem
           icon='folder'
           label={t('replays.library.rail.folders', 'Folders')}
-          selected={view.kind === 'folders'}
+          selected={view?.kind === 'folders'}
           collapsed={collapsed}
           onClick={() => onSelectView({ kind: 'folders' })}
         />
@@ -504,7 +581,7 @@ export function ReplayLibraryRail({
           <PlaylistRailItem
             key={p.id}
             playlist={p}
-            selected={view.kind === 'playlist' && view.id === p.id}
+            selected={view?.kind === 'playlist' && view.id === p.id}
             collapsed={collapsed}
             onSelect={() => onSelectView({ kind: 'playlist', id: p.id })}
           />
@@ -525,7 +602,30 @@ export function ReplayLibraryRail({
             )
           }}
         />
+        <RailItem
+          icon='public'
+          label={t('replays.library.rail.browsePlaylists', 'Browse public playlists')}
+          selected={view === undefined && openBookmarkedId === undefined}
+          collapsed={collapsed}
+          onClick={() => push(BROWSE_PLAYLISTS_PATH)}
+        />
       </RailSection>
+
+      {bookmarkedPlaylists.length > 0 ? (
+        <RailSection>
+          <RailSectionTitle>
+            {t('replays.library.rail.bookmarkedPlaylists', 'Bookmarked playlists')}
+          </RailSectionTitle>
+          {bookmarkedPlaylists.map(p => (
+            <BookmarkedPlaylistRailItem
+              key={p.id}
+              playlist={p}
+              selected={p.id === openBookmarkedId}
+              collapsed={collapsed}
+            />
+          ))}
+        </RailSection>
+      ) : null}
     </RailRoot>
   )
 }

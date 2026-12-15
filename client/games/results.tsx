@@ -93,6 +93,7 @@ import { ConnectedUserContextMenu } from '../users/user-context-menu'
 import {
   dismissGameReviewRequest,
   getGameDeepLink,
+  HIDE_RESULTS_SEARCH,
   navigateToGameResults,
   recordReplayView,
   requestGameReview,
@@ -107,7 +108,7 @@ import { commendBlockedText, GameFeedbackState, useGameRecordFeedback } from './
 import { GameFeedbackMenuProvider } from './game-feedback-menu'
 import { PunishForGameMenuProvider } from './punish-for-game-menu'
 import { SaveReplayMenuContent } from './save-replay-menu'
-import { SpoilerFreeChip, useSpoilerFree } from './spoiler-free'
+import { SpoilerFreeChip, useSpoilerFreeOn } from './spoiler-free'
 
 const Container = styled(CenteredContentContainer)`
   padding-block: 16px;
@@ -291,7 +292,9 @@ export function ConnectedGameResultsPage({
 
   const results = game?.results
 
-  const [spoilerFree, setSpoilerFree] = useSpoilerFree()
+  // Switching tabs drops this from the URL, which shouldn't reveal the results.
+  const [openedHidden] = useState(search === HIDE_RESULTS_SEARCH)
+  const [spoilerFree, setSpoilerFree] = useSpoilerFreeOn(openedHidden)
   const selfIsParticipant =
     !!selfUser &&
     !!game &&

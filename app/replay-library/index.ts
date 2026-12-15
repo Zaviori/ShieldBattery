@@ -76,10 +76,26 @@ export class ReplayLibraryService {
       await this.call('deletePlaylist', id)
       this.notifyChanged()
     })
-    ipcMain.handle('replayLibraryAddToPlaylist', async (_event, playlistId, replayIds) => {
-      const added = await this.call('addToPlaylist', playlistId, replayIds)
+    ipcMain.handle(
+      'replayLibraryAddToPlaylist',
+      async (_event, playlistId, replayIds, fromPlaylistId) => {
+        const added = await this.call('addToPlaylist', playlistId, replayIds, fromPlaylistId)
+        this.notifyChanged()
+        return added
+      },
+    )
+    ipcMain.handle('replayLibraryAddGamesToPlaylist', async (_event, playlistId, games, series) => {
+      const added = await this.call('addGamesToPlaylist', playlistId, games, series)
       this.notifyChanged()
       return added
+    })
+    ipcMain.handle('replayLibraryShowSeriesResults', async (_event, playlistId, seriesId) => {
+      await this.call('showSeriesResults', playlistId, seriesId)
+      this.notifyChanged()
+    })
+    ipcMain.handle('replayLibrarySetServerReplay', async (_event, gameId, replay) => {
+      await this.call('setServerReplay', gameId, replay)
+      this.notifyChanged()
     })
     ipcMain.handle('replayLibraryRemoveFromPlaylist', async (_event, playlistId, replayIds) => {
       await this.call('removeFromPlaylist', playlistId, replayIds)
@@ -94,6 +110,26 @@ export class ReplayLibraryService {
     )
     ipcMain.handle('replayLibraryGetPlaylistsForReplay', async (_event, replayId) =>
       this.call('getPlaylistsForReplay', replayId),
+    )
+    ipcMain.handle('replayLibraryGetPlaylistsHoldingAll', async (_event, replayIds) =>
+      this.call('getPlaylistsHoldingAll', replayIds),
+    )
+    ipcMain.handle('replayLibraryListPlaylistShares', async (_event, userId) =>
+      this.call('listPlaylistShares', userId),
+    )
+    ipcMain.handle(
+      'replayLibraryAddPlaylistShare',
+      async (_event, sharedId, playlistId, userId, syncedContent) => {
+        await this.call('addPlaylistShare', sharedId, playlistId, userId, syncedContent)
+        // The playlist may have changed since `syncedContent` was read from it.
+        this.notifyChanged()
+      },
+    )
+    ipcMain.handle('replayLibrarySetPlaylistShareSynced', async (_event, sharedId, syncedContent) =>
+      this.call('setPlaylistShareSynced', sharedId, syncedContent),
+    )
+    ipcMain.handle('replayLibraryRemovePlaylistShare', async (_event, sharedId) =>
+      this.call('removePlaylistShare', sharedId),
     )
     ipcMain.handle('replayLibraryFindByGameId', async (_event, gameId) =>
       this.call('findReplayIdByGameId', gameId),

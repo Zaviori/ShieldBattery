@@ -1,5 +1,6 @@
 import type { MouseEvent } from 'react'
 import { assertUnreachable } from '../../common/assert-unreachable'
+import { encodePrettyId } from '../../common/pretty-id'
 import { ALL_REPLAY_FOLDER_SORTS, ReplayFolderSort } from '../../common/replay-folders'
 import { urlPath } from '../../common/urls'
 import { useUserLocalStorageValue } from '../react/state-hooks'
@@ -63,6 +64,14 @@ export function encodeViewPathname(view: LibraryView): string {
     default:
       return assertUnreachable(view)
   }
+}
+
+/** The page for browsing public playlists, which sits beside the library rather than being a view of it. */
+export const BROWSE_PLAYLISTS_PATH = '/replays/browse'
+
+/** The path that shows a shared playlist beside the library's rail, which only works in the app. */
+export function getBrowsePlaylistPath(playlistId: string): string {
+  return BROWSE_PLAYLISTS_PATH + urlPath`/${encodePrettyId(playlistId)}`
 }
 
 /** The search param holding the folder the folders view is browsing (absent at the top level). */

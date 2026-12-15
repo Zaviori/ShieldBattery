@@ -37,6 +37,7 @@ import { LoadingDotsArea } from '../progress/dots'
 import { useNow } from '../react/date-hooks'
 import { useStableCallback } from '../react/state-hooks'
 import { useAppDispatch } from '../redux-hooks'
+import { LeaguePlaylistToggle } from '../shared-playlists/league-playlist-toggle'
 import { bodyLarge, bodyMedium, headlineMedium } from '../styles/typography'
 import {
   adminAddLeague,
@@ -509,6 +510,7 @@ function EditLeague({ params: { id: routeId } }: RouteComponentProps<{ id: strin
   return (
     <div>
       <Title>Edit league</Title>
+      <LeaguePlaylistToggle leagueId={id} />
       {error ? <ErrorText>{error.message}</ErrorText> : null}
       <LeagueFormAndPreview>
         {originalLeague ? (

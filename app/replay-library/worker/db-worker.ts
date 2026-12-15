@@ -114,11 +114,23 @@ const calls: ReplayDbCalls = {
   createPlaylist: name => db.createPlaylist(name),
   renamePlaylist: (playlistId, name) => db.renamePlaylist(playlistId, name),
   deletePlaylist: playlistId => db.deletePlaylist(playlistId),
-  addToPlaylist: (playlistId, replayIds) => db.addToPlaylist(playlistId, replayIds),
+  addToPlaylist: (playlistId, replayIds, fromPlaylistId) =>
+    db.addToPlaylist(playlistId, replayIds, fromPlaylistId),
+  addGamesToPlaylist: (playlistId, games, series) =>
+    db.addGamesToPlaylist(playlistId, games, series),
+  showSeriesResults: (playlistId, seriesId) => db.showSeriesResults(playlistId, seriesId),
+  setServerReplay: (gameId, replay) => db.setServerReplay(gameId, replay),
   removeFromPlaylist: (playlistId, replayIds) => db.removeFromPlaylist(playlistId, replayIds),
   movePlaylistEntry: (playlistId, replayId, toIndex) =>
     db.movePlaylistEntry(playlistId, replayId, toIndex),
   getPlaylistsForReplay: replayId => db.getPlaylistsForReplay(replayId),
+  getPlaylistsHoldingAll: replayIds => db.getPlaylistsHoldingAll(replayIds),
+  listPlaylistShares: userId => db.listPlaylistShares(userId),
+  addPlaylistShare: (sharedId, playlistId, userId, syncedContent) =>
+    db.addPlaylistShare(sharedId, playlistId, userId, syncedContent),
+  setPlaylistShareSynced: (sharedId, syncedContent) =>
+    db.setPlaylistShareSynced(sharedId, syncedContent),
+  removePlaylistShare: sharedId => db.removePlaylistShare(sharedId),
   findReplayIdByGameId: gameId => db.findReplayIdByGameId(gameId),
   indexFile: path => indexFile(path),
   setWatchedFolders: folders => watcher.setWatchedFolders(folders),

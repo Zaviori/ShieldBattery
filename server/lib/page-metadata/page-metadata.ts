@@ -5,6 +5,7 @@ import { leaguePageMetadata } from '../leagues/league-page-meta'
 import { lobbyPageMetadata } from '../lobbies/lobby-page-meta'
 import logger from '../logging/logger'
 import { newsPostPageMetadata } from '../news/news-page-meta'
+import { sharedPlaylistPageMetadata } from '../shared-playlists/shared-playlist-page-meta'
 import { userPageMetadata } from '../users/user-page-meta'
 import {
   defaultPageImage,
@@ -47,6 +48,7 @@ const ROUTES: ReadonlyArray<RouteDefinition> = [
   { pattern: '/games/:id/*?', resolver: gamePageMetadata },
   { pattern: '/lobbies/:id/*?', resolver: lobbyPageMetadata },
   { pattern: '/chat/invite/:token', resolver: channelInvitePageMetadata },
+  { pattern: '/playlists/:id', resolver: sharedPlaylistPageMetadata },
 
   staticRoute(
     '/download',

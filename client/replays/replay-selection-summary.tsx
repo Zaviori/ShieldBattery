@@ -28,6 +28,11 @@ export function getBulkBookmarkAction(
   return !bookmarkable.every(e => e.bookmarkedAt !== undefined)
 }
 
+/** Returns whether there's anything on this computer to move to the Recycle Bin. */
+function hasReplayFiles(entries: ReadonlyArray<ReplayLibraryEntry>): boolean {
+  return entries.some(e => !e.isRemote)
+}
+
 function getBookmarkText(bookmark: boolean, t: TFunction) {
   return bookmark
     ? t('replays.library.bookmark', 'Bookmark')
@@ -43,6 +48,7 @@ function getBookmarkText(bookmark: boolean, t: TFunction) {
  */
 export function getBulkReplayActionMenuItems({
   entries,
+  seriesReplayItems,
   inPlaylistView,
   closeMenu,
   onOpenAddToPlaylist,
@@ -52,6 +58,8 @@ export function getBulkReplayActionMenuItems({
   t,
 }: {
   entries: ReadonlyArray<ReplayLibraryEntry>
+  /** The items for getting the replays of the best-of series that's selected, if there are any. */
+  seriesReplayItems: React.ReactNode[]
   inPlaylistView: boolean
   closeMenu: () => void
   onOpenAddToPlaylist: (event: React.MouseEvent | KeyboardEvent) => void
@@ -70,6 +78,7 @@ export function getBulkReplayActionMenuItems({
         onOpenAddToPlaylist(event)
       }}
     />,
+    ...seriesReplayItems,
   ]
 
   if (inPlaylistView) {
@@ -101,6 +110,10 @@ export function getBulkReplayActionMenuItems({
     )
   }
 
+  if (!hasReplayFiles(entries)) {
+    return items
+  }
+
   items.push(
     <Divider key='move-to-recycle-bin-divider' $dense={true} />,
     <DestructiveMenuItem
@@ -124,7 +137,10 @@ const SummaryActions = styled.div`
 `
 
 export interface ReplaySelectionSummaryProps {
+  /** The selected replays, without the ones of series with hidden results. */
   entries: ReadonlyArray<ReplayLibraryEntry>
+  /** How many series with hidden results are selected as well. */
+  hiddenSeriesCount: number
   /** True when the list is day-grouped, so the panel's top should align with the first row. */
   alignWithFirstRow: boolean
   playlists: ReadonlyArray<ReplayPlaylist>
@@ -142,6 +158,7 @@ export interface ReplaySelectionSummaryProps {
  */
 export function ReplaySelectionSummary({
   entries,
+  hiddenSeriesCount,
   alignWithFirstRow,
   playlists,
   inPlaylistView,
@@ -165,11 +182,17 @@ export function ReplaySelectionSummary({
   return (
     <GameSidePanelRoot $alignWithFirstRow={alignWithFirstRow}>
       <GameSidePanelTitle>
-        {t('replays.library.selection.count', {
-          defaultValue_one: '{{count}} replay selected',
-          defaultValue_other: '{{count}} replays selected',
-          count: entries.length,
-        })}
+        {hiddenSeriesCount
+          ? t('replays.library.selection.itemCount', {
+              defaultValue_one: '{{count}} item selected',
+              defaultValue_other: '{{count}} items selected',
+              count: entries.length + hiddenSeriesCount,
+            })
+          : t('replays.library.selection.count', {
+              defaultValue_one: '{{count}} replay selected',
+              defaultValue_other: '{{count}} replays selected',
+              count: entries.length,
+            })}
       </GameSidePanelTitle>
 
       <SummaryActions>
@@ -193,11 +216,13 @@ export function ReplaySelectionSummary({
             onClick={() => onSetBookmarked(bookmark)}
           />
         ) : null}
-        <DestructiveOutlinedButton
-          label={t('replays.library.moveToRecycleBin', 'Move to Recycle Bin')}
-          iconStart='delete'
-          onClick={onMoveToRecycleBin}
-        />
+        {hasReplayFiles(entries) ? (
+          <DestructiveOutlinedButton
+            label={t('replays.library.moveToRecycleBin', 'Move to Recycle Bin')}
+            iconStart='delete'
+            onClick={onMoveToRecycleBin}
+          />
+        ) : null}
       </SummaryActions>
 
       <Popover

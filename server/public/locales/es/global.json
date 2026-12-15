@@ -1113,6 +1113,7 @@
   "common": {
     "actions": {
       "accept": "Aceptar",
+      "add": "Añadir",
       "apply": "Aplicar",
       "back": "Volver",
       "block": "Bloquear",
@@ -1745,6 +1746,8 @@
       "adminActions": "Acciones de administrador",
       "banned": "Baneado",
       "banUser": "Banear a {{name}}",
+      "bookmarkGames": "Guardar partidas",
+      "bookmarkGamesInfo": "Muestra las partidas de esta liga junto a tus playlists, con los resultados ocultos",
       "copyLink": "Copiar enlace a la liga",
       "dateText": "{{startDate}} a {{endDate}}",
       "games": "Partidas",
@@ -2929,9 +2932,23 @@
     "activity": {
       "title": "Replays"
     },
+    "addToPlaylist": {
+      "added": "Añadido a {{playlist}}",
+      "alreadyIn": "Ya está en {{playlist}}",
+      "downloadNote": "Las repeticiones se descargan cuando las ves.",
+      "error": "Se ha producido un error al añadir a la playlist.",
+      "hiddenNote": "Tu playlist también ocultará los resultados y el número de partidas hasta que decidas verlos.",
+      "lengthNote": "Tu playlist mostrará cuánto duraron estas partidas.",
+      "notPlayed": "No hay repeticiones de las partidas que has elegido.",
+      "playlist": "Playlist",
+      "someGames": "Partidas sueltas",
+      "title": "Añadir a playlist",
+      "wholeSeriesFormat": "La serie completa ({{format}})"
+    },
     "fileDropError": "Hubo un problema al abrir el replay",
     "fileDropText": "Suelta las replays aquí para verlas con ShieldBattery.",
     "library": {
+      "addSeriesToPlaylist": "Añadir la serie completa a playlist…",
       "addToPlaylist": "Añadir a playlist…",
       "bookmark": "Añadir marcador",
       "bookmarkedEmpty": "No hay replays marcados",
@@ -2987,11 +3004,14 @@
       "noFolders": "No hay carpetas de replays",
       "noFoldersBody": "Añade una carpeta en Ajustes > Aplicación > Sistema para empezar a indexar replays.",
       "noMatches": "Ningún replay coincide",
+      "notInFolders": "No está en tus carpetas",
+      "notInFoldersTooltip": "No hay ningún archivo de esta repetición en tus carpetas. Se descarga cuando la ves.",
       "playlist": {
         "createError": "Error al crear la playlist: {{errorMessage}}",
         "createTitle": "Nueva playlist",
         "deleteBody": "¿Eliminar \"{{name}}\"? Se quitarán sus entradas, pero los archivos de replay en disco no se verán afectados.",
         "deleteError": "Error al eliminar la playlist: {{errorMessage}}",
+        "deleteSharedBody": "Su enlace dejará de funcionar.",
         "deleteTitle": "¿Eliminar playlist?",
         "nameLabel": "Nombre de la playlist",
         "nameRequired": "Introduce un nombre para la playlist",
@@ -3003,11 +3023,15 @@
       "rail": {
         "allReplays": "Todos los replays",
         "bookmarked": "Marcadores",
+        "bookmarkedPlaylists": "Playlists marcadas",
+        "browsePlaylists": "Explorar playlists públicas",
+        "editPlaylistPage": "Escribir o editar página",
         "folders": "Carpetas",
         "library": "Biblioteca",
         "newPlaylist": "Nueva playlist",
         "playlistActions": "Acciones de la playlist",
-        "playlists": "Playlists"
+        "playlists": "Playlists",
+        "sharePlaylist": "Compartir o hacer pública"
       },
       "removeBookmark": "Quitar marcador",
       "removeFromPlaylist": "Quitar de la playlist",
@@ -3015,7 +3039,10 @@
       "selection": {
         "count_one": "{{count}} replay seleccionado",
         "count_many": "{{count}} de replays seleccionados",
-        "count_other": "{{count}} replays seleccionados"
+        "count_other": "{{count}} replays seleccionados",
+        "itemCount_one": "{{count}} elemento seleccionado",
+        "itemCount_many": "{{count}} elementos seleccionados",
+        "itemCount_other": "{{count}} elementos seleccionados"
       },
       "showInExplorer": "Mostrar en el Explorador",
       "sourceTagBnet": "B.NET",
@@ -3042,9 +3069,127 @@
       "gameType": "Tipo de juego: {{gameTypeLabel}}",
       "loadingError": "Hubo un problema al cargar el replay"
     },
+    "publicPlaylists": {
+      "allLeagueGames": "Todas las partidas de la liga",
+      "empty": "Nadie ha hecho pública una playlist todavía. Para añadir una, comparte una playlist desde tus replays y márcala como pública.",
+      "filters": {
+        "anyLeague": "Cualquiera",
+        "league": "Liga",
+        "name": "Nombre de la playlist",
+        "players": "Jugadores (Jugador 1, Jugador 2)"
+      },
+      "hasSeries": "Series al mejor de varias",
+      "noMatches": "Ninguna playlist coincide con estos filtros.",
+      "retry": "No se pudieron cargar las playlists. Intentar de nuevo",
+      "title": "Playlists públicas"
+    },
     "replayInfoDialog": {
       "title": "Información de replay",
       "watch": "Mirar"
+    },
+    "series": {
+      "download": "Descargar serie",
+      "downloaded": "Serie descargada",
+      "downloadError": "No se pudo descargar la serie completa. Inténtalo de nuevo más tarde.",
+      "downloading": "Descargando serie…",
+      "removedFromPlaylist": "Quitado de {{playlist}}",
+      "removeFromPlaylist": "Quitar la serie completa de la playlist",
+      "save": "Guardar serie en mi carpeta…",
+      "saved": "Serie guardada en tu carpeta de replays",
+      "saveError": "No se pudo guardar la serie completa. Inténtalo de nuevo más tarde.",
+      "saveHidden": {
+        "body": "Esto revela cuántas partidas se jugaron: habrá un archivo por cada partida en tu carpeta de replays y aparecerán en Todos los replays. Para ver la serie sin conexión y sin spoilers, usa «Descargar serie».",
+        "confirm": "Guardar de todos modos",
+        "title": "¿Guardar la serie en tu carpeta?"
+      },
+      "showResults": "Mostrar resultados"
+    },
+    "sharedPlaylist": {
+      "afterSharingNote": "Cuando la compartas, podrás escribir una página en torno a sus partidas y cambiar la duración de cada serie.",
+      "automaticFormat": "Auto ({{format}})",
+      "automaticLength": "Automática",
+      "bestOf": "Al mejor de {{games}}",
+      "bestOfSubtext": "al mejor de {{games}}",
+      "bookmarkError": "Hubo un error al cambiar el marcador.",
+      "copyLink": "Copiar enlace",
+      "createDescription": "Crea un enlace a “{{name}}”. Cualquiera que tenga el enlace podrá ver la playlist, incluidos los replays que añadas más adelante.",
+      "createError": "Error al compartir la playlist: {{errorMessage}}",
+      "createLink": "Crear enlace",
+      "createPageDescription": "Para escribir una página, “{{name}}” necesita primero un enlace. Cualquiera que tenga el enlace podrá ver la página y los replays, incluidos los que añadas más adelante.",
+      "deleted": "La playlist ya no se comparte.",
+      "deleteError": "Hubo un error al quitar el enlace.",
+      "dialogTitle": "Compartir playlist",
+      "empty": "Aquí no hay replays que puedas ver.",
+      "gameNotPlayed": "No hay replay de esta partida. Probablemente la serie ya había terminado.",
+      "gameNumber": "Partida {{number}}",
+      "hasSeriesLabel": "Agrupar las partidas en series al mejor de varias",
+      "hiddenCount_one": "{{count}} replay más es de una partida privada",
+      "hiddenCount_many": "{{count}} de replays más son de partidas privadas",
+      "hiddenCount_other": "{{count}} replays más son de partidas privadas",
+      "hideResultsLabel": "Ocultar los resultados hasta que cada espectador decida verlos",
+      "link": {
+        "playlist": "Playlist",
+        "unavailable": "Playlist no disponible"
+      },
+      "linkCopied": "Enlace copiado",
+      "linkDescription": "Cualquiera que tenga este enlace puede ver la playlist. Los cambios que hagas también aparecerán ahí.",
+      "linkLabel": "Enlace",
+      "loadError": "Hubo un error al cargar la playlist.",
+      "logInRequired": "Inicia sesión para compartir una playlist.",
+      "menu": {
+        "copyError": "No se pudo copiar el enlace.",
+        "copyLink": "Copiar enlace",
+        "linkCopied": "Enlace copiado al portapapeles",
+        "open": "Abrir playlist",
+        "report": "Reportar nombre o página",
+        "viewCreator": "Ver el perfil de {{name}}"
+      },
+      "noShareableGames": "Ninguno de estos replays está disponible en el servidor, así que no se pueden compartir.",
+      "notFound": "Esta playlist no existe.",
+      "onlyFirstGames": "Solo se comparten los primeros {{max}}.",
+      "openEnded": "Serie sin límite",
+      "openEndedSubtext": "sin límite",
+      "openPageNote": "<0>Abre la playlist</0> para escribir una página en torno a sus partidas o para cambiar la duración de cada serie.",
+      "page": {
+        "create": "Escribir una página",
+        "edit": "Editar página",
+        "gamesSection": "Partidas sueltas",
+        "help": "Las partidas aparecen donde su enlace ocupa una línea propia. Deja la página vacía para mostrar solo la lista de partidas.",
+        "insertGames": "Insertar partidas",
+        "label": "Página (Markdown)",
+        "moreGames": "Más partidas",
+        "noGamesHelp": "Para insertar partidas, primero añade sus replays a esta playlist desde tu biblioteca. Solo se pueden insertar los replays que están en el servidor de ShieldBattery. Lo que has escrito seguirá aquí cuando vuelvas, siempre que no cierres la app.",
+        "saveError": "Hubo un error al guardar la página.",
+        "seriesSection": "Series completas"
+      },
+      "playAll_one": "{{count}} partida",
+      "playAll_many": "Todas las {{count}} partidas",
+      "playAll_other": "Todas las {{count}} partidas",
+      "playAllSubtext_one": "{{count}} partida",
+      "playAllSubtext_many": "todas las {{count}} partidas",
+      "playAllSubtext_other": "todas las {{count}} partidas",
+      "publicLabel": "Pública: mostrarla en Replays para que todos puedan encontrarla",
+      "replayCount_one": "{{count}} replay",
+      "replayCount_many": "{{count}} de replays",
+      "replayCount_other": "{{count}} replays",
+      "report": {
+        "alreadyReported": "Ya reportaste esta playlist.",
+        "description": "Reporta esta playlist si su nombre o su página son ofensivos o incumplen las reglas de otra forma. El equipo de ShieldBattery revisa los reportes.",
+        "details": "Detalles (opcional)",
+        "error": "Algo salió mal al enviar tu reporte. Inténtalo de nuevo más tarde.",
+        "rateLimited": "Has enviado demasiados reportes recientemente. Inténtalo de nuevo más tarde.",
+        "restricted": "Actualmente tienes restringido el envío de reportes.",
+        "submitted": "Reporte enviado.",
+        "title": "Reportar playlist"
+      },
+      "seriesLength": "Duración de la serie",
+      "seriesLengthError": "Hubo un error al cambiar la duración de la serie.",
+      "settingsError": "Hubo un error al cambiar los ajustes de la playlist.",
+      "shareableCount": "Solo se pueden compartir replays de partidas de ShieldBattery: {{shareable}} de {{total}} en esta playlist.",
+      "shareLoadError": "Error al cargar la playlist: {{errorMessage}}",
+      "stopSharing": "Dejar de compartir",
+      "tooManyBookmarks": "Tienes demasiadas playlists marcadas. Quita una para añadir otra.",
+      "updatedAt": "Actualizada: {{date}}"
     },
     "watch": {
       "errorBody": "Hubo un problema al descargar o cargar el replay. Por favor, inténtalo de nuevo más tarde.",

@@ -7,8 +7,12 @@ import { RaceChar } from '../../common/races'
 import { ReplayLibraryEntry, ReplayLibraryPlayer } from '../../common/replays-library'
 import { makeSbUserId } from '../../common/users/sb-user-id'
 import {
+  collapseHiddenSeries,
+  expandHiddenSeries,
   getGameRecordUserIds,
+  getPositionPastRow,
   getReplayDisplayTeams,
+  getSeriesPosition,
   groupReplaysByDay,
   isManualPlaylistOrder,
   playersToDisplayTeams,
@@ -36,6 +40,7 @@ function makeEntry(id: number, gameTime: number): ReplayLibraryEntry {
     gameType: 2,
     durationFrames: 24 * 600,
     parseError: false,
+    isRemote: false,
     players: [],
   }
 }
@@ -52,6 +57,7 @@ function makeParseErrorEntry(id: number): ReplayLibraryEntry {
     gameType: 2,
     durationFrames: 0,
     parseError: true,
+    isRemote: false,
     players: [],
   }
 }
@@ -301,5 +307,58 @@ describe('isManualPlaylistOrder', () => {
   test('is false for non-playlist views', () => {
     expect(isManualPlaylistOrder({ kind: 'all' }, '')).toBe(false)
     expect(isManualPlaylistOrder({ kind: 'bookmarked' }, '')).toBe(false)
+  })
+})
+
+describe('client/replays/replay-library-helpers/getSeriesPosition', () => {
+  test('tells where each run of replays of the same series starts and ends', () => {
+    const entries = ['a', 'a', 'b', undefined, 'a'].map((id, i) => ({
+      ...makeEntry(i, i),
+      series: id ? { id, bestOf: 3 as const } : undefined,
+    }))
+    const positions = entries.map((_, i) => getSeriesPosition(entries, i))
+
+    expect(positions).toEqual([
+      { bestOf: 3, isFirst: true, isLast: false },
+      { bestOf: 3, isFirst: false, isLast: true },
+      { bestOf: 3, isFirst: true, isLast: true },
+      undefined,
+      { bestOf: 3, isFirst: true, isLast: true },
+    ])
+  })
+})
+
+describe('client/replays/replay-library-helpers/hidden series', () => {
+  const [before, game1, game2, game3, after] = [undefined, 's', 's', 's', undefined].map(
+    (id, i) => ({
+      ...makeEntry(i, i),
+      series: id ? { id, bestOf: 5 as const, isHidden: true } : undefined,
+    }),
+  )
+  const entries = [before, game1, game2, game3, after]
+  const hiddenEntries = [game1, game2, game3]
+  const rows = [before, game1, after]
+
+  test('are listed as their first game only', () => {
+    expect(collapseHiddenSeries(entries, hiddenEntries)).toEqual(rows)
+    // That game may not be loaded yet, or come later because of how the list is sorted.
+    expect(collapseHiddenSeries([after, game3], hiddenEntries)).toEqual([after, game1])
+  })
+
+  test('leave other series as they are', () => {
+    const shown = { ...game2, series: { id: 's', bestOf: 5 as const } }
+    expect(collapseHiddenSeries([shown, shown], [])).toEqual([shown, shown])
+  })
+
+  test('are acted on as a whole', () => {
+    expect(expandHiddenSeries([game1, after], hiddenEntries)).toEqual([...hiddenEntries, after])
+  })
+
+  test('are moved past as a whole', () => {
+    expect(getPositionPastRow(entries, rows, 0, 1)).toBe(3)
+    expect(getPositionPastRow(entries, rows, 2, -1)).toBe(1)
+    expect(getPositionPastRow([before, after], [before, after], 0, 1)).toBe(1)
+    // The next replay isn't loaded yet.
+    expect(getPositionPastRow(entries, rows, 2, 1)).toBe(5)
   })
 })

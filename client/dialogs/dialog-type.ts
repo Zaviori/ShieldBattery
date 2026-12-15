@@ -1,4 +1,5 @@
 import { ChannelPermissions, SbChannelId } from '../../common/chat'
+import { SeriesFormat } from '../../common/games/best-of'
 import { GameRecordJson } from '../../common/games/games'
 import { TranslationLanguage } from '../../common/i18n'
 import { ClientLeagueUserChangeJson, LeagueId, LeagueJson } from '../../common/leagues/leagues'
@@ -12,6 +13,7 @@ import {
   MatchmakingType,
   PublicMatchmakingRatingChangeJson,
 } from '../../common/matchmaking'
+import { RemoteReplayGame } from '../../common/replays-library'
 import { GameDefaultsPreset } from '../../common/settings/local-settings'
 import { SbUserId } from '../../common/users/sb-user-id'
 import { PunishFromReportOutcome, ReportRole } from '../games/report-punishments'
@@ -38,6 +40,7 @@ export enum DialogType {
   ChannelTransferOwnership = 'channelTransferOwnership',
   ChannelUnbanUser = 'channelUnbanUser',
   ChannelUserPermissions = 'channelUserPermissions',
+  AddToPlaylist = 'addToPlaylist',
   CreatePlaylist = 'createPlaylist',
   DeleteAccount = 'deleteAccount',
   DeletePlaylist = 'deletePlaylist',
@@ -77,8 +80,11 @@ export enum DialogType {
   ReplayInfo = 'replayInfo',
   ReplayLoad = 'replayLoad',
   ReportGame = 'reportGame',
+  ReportPlaylist = 'reportPlaylist',
   ResolveGameResults = 'resolveGameResults',
   Rules = 'rules',
+  SharePlaylist = 'sharePlaylist',
+  SaveHiddenSeries = 'saveHiddenSeries',
   Simple = 'simple',
   ShieldBatteryHealth = 'shieldBatteryHealth',
   StaffNoteDeleteConfirmation = 'staffNoteDeleteConfirmation',
@@ -246,11 +252,27 @@ type ChannelUserPermissionsDialogPayload = BaseDialogPayload<
     onSuccess: (userId: SbUserId, newPermissions: ChannelPermissions) => void
   }
 >
+type AddToPlaylistDialogPayload = BaseDialogPayload<
+  typeof DialogType.AddToPlaylist,
+  {
+    /** A single game, or all the games of `series` in the order they were played. */
+    games: RemoteReplayGame[]
+    series?: SeriesFormat & { id: string; shownLength: number }
+    spoilerFree?: boolean
+  }
+>
 type CreatePlaylistDialogPayload = BaseDialogPayload<
   typeof DialogType.CreatePlaylist,
   {
     /** Called with the new playlist's id/name once it's been created (before the dialog closes). */
     onCreated: (id: number, name: string) => void
+  }
+>
+type SaveHiddenSeriesDialogPayload = BaseDialogPayload<
+  typeof DialogType.SaveHiddenSeries,
+  {
+    /** Called if the user still wants to save the series. */
+    onConfirm: () => void
   }
 >
 type DeleteAccountDialogPayload = BaseDialogPayload<typeof DialogType.DeleteAccount>
@@ -486,6 +508,22 @@ type RemoveUserAvatarDialogPayload = BaseDialogPayload<
     userId: SbUserId
   }
 >
+type ReportPlaylistDialogPayload = BaseDialogPayload<
+  typeof DialogType.ReportPlaylist,
+  {
+    /** The id of the shared playlist. */
+    playlistId: string
+    name: string
+  }
+>
+type SharePlaylistDialogPayload = BaseDialogPayload<
+  typeof DialogType.SharePlaylist,
+  {
+    playlistId: number
+    name: string
+    writePage?: boolean
+  }
+>
 type RenamePlaylistDialogPayload = BaseDialogPayload<
   typeof DialogType.RenamePlaylist,
   {
@@ -580,6 +618,7 @@ export type DialogPayload =
   | ChannelLeaveConfirmationDialogPayload
   | ChannelTransferOwnershipDialogPayload
   | ChannelUnbanUserDialogPayload
+  | AddToPlaylistDialogPayload
   | CreatePlaylistDialogPayload
   | DeleteAccountDialogPayload
   | DeletePlaylistDialogPayload
@@ -619,8 +658,11 @@ export type DialogPayload =
   | ReplayInfoDialogPayload
   | ReplayLoadDialogPayload
   | ReportGameDialogPayload
+  | ReportPlaylistDialogPayload
   | ResolveGameResultsDialogPayload
   | RulesDialogPayload
+  | SaveHiddenSeriesDialogPayload
+  | SharePlaylistDialogPayload
   | SimpleDialogPayload
   | ShieldBatteryHealthDialogPayload
   | StaffNoteDeleteConfirmationDialogPayload

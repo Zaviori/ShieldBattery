@@ -1087,6 +1087,7 @@
   "common": {
     "actions": {
       "accept": "接受",
+      "add": "添加",
       "apply": "应用",
       "back": "返回",
       "block": "屏蔽",
@@ -1703,6 +1704,8 @@
       "adminActions": "管理员操作",
       "banned": "已封禁",
       "banUser": "封禁 {{name}}",
+      "bookmarkGames": "收藏对局",
+      "bookmarkGamesInfo": "将此联赛的对局列在你的播放列表中，并隐藏结果",
       "copyLink": "复制联赛链接",
       "dateText": "{{startDate}} 至 {{endDate}}",
       "games": "比赛",
@@ -2831,9 +2834,23 @@
     "activity": {
       "title": "录像"
     },
+    "addToPlaylist": {
+      "added": "已添加到 {{playlist}}",
+      "alreadyIn": "已在 {{playlist}} 中",
+      "downloadNote": "录像会在你观看时下载。",
+      "error": "添加到播放列表时出错。",
+      "hiddenNote": "在你选择查看之前，你的播放列表也会隐藏结果和对局数量。",
+      "lengthNote": "你的播放列表会显示这些对局的时长。",
+      "notPlayed": "你选择的对局没有录像。",
+      "playlist": "播放列表",
+      "someGames": "单场对局",
+      "title": "添加到播放列表",
+      "wholeSeriesFormat": "整个系列赛（{{format}}）"
+    },
     "fileDropError": "打开录像文件时出现问题",
     "fileDropText": "将录像拖到这里即可使用ShieldBattery观看录像。",
     "library": {
+      "addSeriesToPlaylist": "将整个系列赛添加到播放列表…",
       "addToPlaylist": "添加到播放列表…",
       "bookmark": "添加书签",
       "bookmarkedEmpty": "没有已加书签的录像",
@@ -2875,11 +2892,14 @@
       "noFolders": "没有录像文件夹",
       "noFoldersBody": "在设置 > 应用程序 > 系统中添加文件夹，即可开始索引录像。",
       "noMatches": "没有符合条件的录像",
+      "notInFolders": "不在你的文件夹中",
+      "notInFoldersTooltip": "你的文件夹中没有此录像的文件。录像会在你观看时下载。",
       "playlist": {
         "createError": "创建播放列表时出错：{{errorMessage}}",
         "createTitle": "新建播放列表",
         "deleteBody": "确定删除“{{name}}”？其中的条目将被移除，但磁盘上的录像文件不会受到影响。",
         "deleteError": "删除播放列表时出错：{{errorMessage}}",
+        "deleteSharedBody": "其链接将失效。",
         "deleteTitle": "删除播放列表？",
         "nameLabel": "播放列表名称",
         "nameRequired": "请输入播放列表名称",
@@ -2891,17 +2911,22 @@
       "rail": {
         "allReplays": "全部录像",
         "bookmarked": "书签",
+        "bookmarkedPlaylists": "已加书签的播放列表",
+        "browsePlaylists": "浏览公开播放列表",
+        "editPlaylistPage": "编写或编辑页面",
         "folders": "文件夹",
         "library": "录像库",
         "newPlaylist": "新建播放列表",
         "playlistActions": "播放列表操作",
-        "playlists": "播放列表"
+        "playlists": "播放列表",
+        "sharePlaylist": "分享或公开"
       },
       "removeBookmark": "取消书签",
       "removeFromPlaylist": "从播放列表中移除",
       "scanningTitle": "正在扫描录像文件夹……",
       "selection": {
-        "count_other": "已选择 {{count}} 个录像"
+        "count_other": "已选择 {{count}} 个录像",
+        "itemCount_other": "已选择 {{count}} 项"
       },
       "showInExplorer": "在资源管理器中显示",
       "sourceTagBnet": "B.NET",
@@ -2928,9 +2953,119 @@
       "gameType": "游戏类型：{{gameTypeLabel}}",
       "loadingError": "加载录像时遇到问题"
     },
+    "publicPlaylists": {
+      "allLeagueGames": "该联赛的全部游戏",
+      "empty": "还没有人公开播放列表。如需添加，请从您的录像中分享一个播放列表，并将其设为公开。",
+      "filters": {
+        "anyLeague": "不限",
+        "league": "联赛",
+        "name": "播放列表名称",
+        "players": "玩家（玩家 1, 玩家 2）"
+      },
+      "hasSeries": "BO 系列赛",
+      "noMatches": "没有符合这些筛选条件的播放列表。",
+      "retry": "无法加载播放列表。重试",
+      "title": "公开播放列表"
+    },
     "replayInfoDialog": {
       "title": "录像信息",
       "watch": "观看"
+    },
+    "series": {
+      "download": "下载系列赛",
+      "downloaded": "系列赛已下载",
+      "downloadError": "未能完整下载系列赛。请稍后重试。",
+      "downloading": "正在下载系列赛…",
+      "removedFromPlaylist": "已从 {{playlist}} 中移除",
+      "removeFromPlaylist": "从播放列表中移除整个系列赛",
+      "save": "将系列赛保存到我的文件夹…",
+      "saved": "系列赛已保存到你的录像文件夹",
+      "saveError": "未能完整保存系列赛。请稍后重试。",
+      "saveHidden": {
+        "body": "这会透露一共打了多少局：你的录像文件夹中每局对局都会有一个文件，并且会显示在“全部录像”中。如果想离线观看系列赛且不被剧透，请改用“下载系列赛”。",
+        "confirm": "仍然保存",
+        "title": "将系列赛保存到你的文件夹？"
+      },
+      "showResults": "显示结果"
+    },
+    "sharedPlaylist": {
+      "afterSharingNote": "分享后，您可以围绕其中的游戏编写页面，并更改每个系列赛的长度。",
+      "automaticFormat": "自动（{{format}}）",
+      "automaticLength": "自动",
+      "bestOf": "BO{{games}}",
+      "bestOfSubtext": "BO{{games}}",
+      "bookmarkError": "更改书签时出错。",
+      "copyLink": "复制链接",
+      "createDescription": "为“{{name}}”创建链接。任何拥有链接的人都可以查看该播放列表，包括您之后添加的录像。",
+      "createError": "分享播放列表时出错：{{errorMessage}}",
+      "createLink": "创建链接",
+      "createPageDescription": "要编写页面，“{{name}}”需要先有链接。任何拥有链接的人都可以查看该页面和录像，包括您之后添加的录像。",
+      "deleted": "该播放列表已停止分享。",
+      "deleteError": "移除链接时出错。",
+      "dialogTitle": "分享播放列表",
+      "empty": "这里没有您可以观看的录像。",
+      "gameNotPlayed": "没有这局游戏的录像。系列赛很可能已经结束了。",
+      "gameNumber": "第 {{number}} 局",
+      "hasSeriesLabel": "将游戏按 BO 系列赛分组",
+      "hiddenCount_other": "另有 {{count}} 个录像来自私人游戏",
+      "hideResultsLabel": "隐藏结果，直到观看者选择查看",
+      "link": {
+        "playlist": "播放列表",
+        "unavailable": "播放列表不可用"
+      },
+      "linkCopied": "链接已复制",
+      "linkDescription": "任何拥有此链接的人都可以查看该播放列表。您所做的更改也会同步显示。",
+      "linkLabel": "链接",
+      "loadError": "加载播放列表时出错。",
+      "logInRequired": "请登录以分享播放列表。",
+      "menu": {
+        "copyError": "无法复制链接。",
+        "copyLink": "复制链接",
+        "linkCopied": "链接已复制到剪贴板",
+        "open": "打开播放列表",
+        "report": "举报名称或页面",
+        "viewCreator": "查看 {{name}} 的资料"
+      },
+      "noShareableGames": "这些录像在服务器上均不可用，因此无法分享。",
+      "notFound": "此播放列表不存在。",
+      "onlyFirstGames": "其中仅前 {{max}} 个会被分享。",
+      "openEnded": "不限局数的系列赛",
+      "openEndedSubtext": "不限局数",
+      "openPageNote": "<0>打开播放列表</0>，即可围绕其中的游戏编写页面，或更改每个系列赛的长度。",
+      "page": {
+        "create": "编写页面",
+        "edit": "编辑页面",
+        "gamesSection": "单场对局",
+        "help": "游戏会显示在其链接单独成行的位置。将页面留空则只显示游戏列表。",
+        "insertGames": "插入游戏",
+        "label": "页面（Markdown）",
+        "moreGames": "更多游戏",
+        "noGamesHelp": "要插入游戏，请先从录像库将其录像添加到此播放列表。只能插入 ShieldBattery 服务器上已有的录像。只要您不关闭客户端，回来时已编写的内容仍会保留。",
+        "saveError": "保存页面时出错。",
+        "seriesSection": "整个系列赛"
+      },
+      "playAll_other": "打满 {{count}} 局",
+      "playAllSubtext_other": "打满 {{count}} 局",
+      "publicLabel": "公开：在“录像”中列出，供所有人浏览",
+      "replayCount_other": "{{count}} 个录像",
+      "report": {
+        "alreadyReported": "您已经举报过此播放列表了。",
+        "description": "如果此播放列表的名称或页面含有冒犯性内容或以其他方式违反规则，请举报。举报将由 ShieldBattery 工作人员审核。",
+        "details": "详情（可选）",
+        "error": "提交举报时出错。请稍后再试。",
+        "rateLimited": "您最近提交的举报过多。请稍后再试。",
+        "restricted": "您当前被限制举报。",
+        "submitted": "举报已提交。",
+        "title": "举报播放列表"
+      },
+      "seriesLength": "系列赛长度",
+      "seriesLengthError": "更改系列赛长度时出错。",
+      "settingsError": "更改播放列表设置时出错。",
+      "shareableCount": "只能分享 ShieldBattery 游戏的录像：此播放列表中的 {{total}} 个录像里有 {{shareable}} 个可以分享。",
+      "shareLoadError": "加载播放列表时出错：{{errorMessage}}",
+      "stopSharing": "停止分享",
+      "tooManyBookmarks": "您加书签的播放列表过多。请先取消一个，再添加新的。",
+      "updatedAt": "更新于 {{date}}"
     },
     "watch": {
       "errorBody": "下载或加载录像时出现问题，请稍后再试。",

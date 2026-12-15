@@ -75,6 +75,11 @@ const KIND_INFO: Record<
     noun: ['review request', 'review requests'],
     url: '/admin/review-requests',
   },
+  playlistReports: {
+    icon: 'playlist_remove',
+    noun: ['playlist report', 'playlist reports'],
+    url: '/admin/playlist-reports',
+  },
 }
 
 function ReportCount({ kind, times }: { kind: AdminReportKind; times: readonly number[] }) {

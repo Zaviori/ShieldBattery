@@ -4,6 +4,7 @@ import {
   findNeighborOutside,
   getSelectedIds,
   LibrarySelection,
+  selectAllOf,
   selectOnly,
   selectRangeTo,
   toggleInSelection,
@@ -20,6 +21,13 @@ describe('client/replays/replay-library-selection', () => {
     const selection = selectOnly(12)
     expect(selected(selection)).toEqual([12])
     expect(selection.multi).toBeUndefined()
+  })
+
+  test('selecting given rows replaces the selection and focuses the first one', () => {
+    const selection = selectAllOf([12, 13, 14])
+    expect(selected(selection)).toEqual([12, 13, 14])
+    expect(selection.focusedId).toBe(12)
+    expect(selectAllOf([12])).toEqual(selectOnly(12))
   })
 
   test('with no stored focus, the fallback focused row is the selection', () => {

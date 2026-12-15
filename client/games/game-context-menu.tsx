@@ -5,12 +5,14 @@ import { MaterialIcon } from '../icons/material/material-icon'
 import { Divider } from '../material/menu/divider'
 import { MenuItem } from '../material/menu/item'
 import { MenuList } from '../material/menu/menu'
+import { useAppDispatch } from '../redux-hooks'
+import { openAddToPlaylistDialog } from '../shared-playlists/action-creators'
 import { navigateToGameResults, recordReplayView } from './action-creators'
 import { useGameReplayActions } from './use-game-replay-actions'
 
 /**
- * The row context menu shared by the games list and match history pages: "View full results",
- * plus a replay action when one is available -- in the Electron app, "Watch replay" and a
+ * The row context menu shared by the pages that list games: "View full results", plus replay
+ * actions when there is a replay -- in the Electron app, "Watch replay", "Add to playlist" and a
  * "Save replay" item that opens the destination menu (owned by the caller, anchored at this same
  * menu's position); on web, a "Download replay" item instead.
  *
@@ -21,13 +23,16 @@ export function GameContextMenuContent({
   game,
   onDismiss,
   onOpenSaveMenu,
+  onViewResults = navigateToGameResults,
 }: {
   game: ReadonlyDeep<GameRecordJson>
   onDismiss: () => void
   /** Opens the "Save replay" destination menu, anchored at this menu's position (Electron only). */
   onOpenSaveMenu: (event: React.MouseEvent | KeyboardEvent) => void
+  onViewResults?: (gameId: string) => void
 }) {
   const { t } = useTranslation()
+  const dispatch = useAppDispatch()
   const { replayInfo, onWatchReplay, isStartingReplay } = useGameReplayActions(game.id)
 
   // Built as a flat array (rather than a conditional fragment) so every item stays a direct
@@ -40,7 +45,7 @@ export function GameContextMenuContent({
       text={t('games.sidePanel.viewFullResults', 'View full results')}
       onClick={() => {
         onDismiss()
-        navigateToGameResults(game.id)
+        onViewResults(game.id)
       }}
     />,
   ]
@@ -56,6 +61,15 @@ export function GameContextMenuContent({
         onClick={() => {
           onDismiss()
           onWatchReplay()
+        }}
+      />,
+      <MenuItem
+        key='add-to-playlist'
+        icon={<MaterialIcon icon='playlist_add' />}
+        text={t('replays.library.addToPlaylist', 'Add to playlist…')}
+        onClick={() => {
+          onDismiss()
+          dispatch(openAddToPlaylistDialog([game]))
         }}
       />,
       <MenuItem

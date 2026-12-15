@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { MaterialIcon } from '../icons/material/material-icon'
 import { FilterChip } from '../material/filter-chip'
@@ -11,6 +12,19 @@ import { SPOILER_FREE_KEY } from './spoiler-free-setting'
  */
 export function useSpoilerFree(): [spoilerFree: boolean, setSpoilerFree: (v: boolean) => void] {
   return useUserLocalStorageValue(SPOILER_FREE_KEY, false)
+}
+
+/**
+ * Whether to hide spoilers on a surface that may ask for that itself. If it does, spoilers are
+ * hidden until the user chooses to see them there, which leaves their own setting as it is.
+ * Otherwise this is the same as `useSpoilerFree`.
+ */
+export function useSpoilerFreeOn(
+  hiddenByDefault: boolean,
+): [spoilerFree: boolean, setSpoilerFree: (v: boolean) => void] {
+  const userSetting = useSpoilerFree()
+  const surfaceSetting = useState(true)
+  return hiddenByDefault ? surfaceSetting : userSetting
 }
 
 /** Toggle chip for the spoiler-free setting, shared by every surface that offers the control. */

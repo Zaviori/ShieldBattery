@@ -25,6 +25,9 @@ const LoadableGameReports = React.lazy(async () => ({
 const LoadableReviewRequests = React.lazy(async () => ({
   default: (await import('../games/admin-review-requests')).AdminReviewRequests,
 }))
+const LoadablePlaylistReports = React.lazy(async () => ({
+  default: (await import('../shared-playlists/admin-playlist-reports')).AdminPlaylistReports,
+}))
 const LoadableMapManager = IS_ELECTRON
   ? React.lazy(async () => ({
       default: (await import('./map-manager')).AdminMapManager,
@@ -256,6 +259,15 @@ export default function AdminPanel() {
           description: 'Disputed matchmaking results awaiting a decision',
           icon: 'gavel',
           reportKind: 'reviewRequests',
+        },
+        {
+          path: '/admin/playlist-reports',
+          allowed: !!perms?.manageGameReports,
+          Component: LoadablePlaylistReports,
+          title: 'Playlist reports',
+          description: 'Shared playlists reported for their name',
+          icon: 'playlist_remove',
+          reportKind: 'playlistReports',
         },
         {
           path: '/admin/restricted-names',

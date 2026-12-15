@@ -21,6 +21,11 @@ export function selectOnly(id: number | undefined): LibrarySelection {
   return { focusedId: id, anchorId: id, multi: undefined }
 }
 
+/** Selects exactly the given rows, focusing the first one. */
+export function selectAllOf(ids: ReadonlyArray<number>): LibrarySelection {
+  return { ...selectOnly(ids[0]), multi: ids.length > 1 ? new Set(ids) : undefined }
+}
+
 /** Drops the multi-selection, keeping the focused row (and so the inspector) where it is. */
 export function collapseSelection(selection: LibrarySelection): LibrarySelection {
   return selection.multi ? selectOnly(selection.focusedId) : selection

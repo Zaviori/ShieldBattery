@@ -35,7 +35,10 @@ import {
   ReplayLibraryStatus,
   ReplayPlaylist,
 } from '../../common/replays-library'
+import { openDialog, openSimpleDialog } from '../dialogs/action-creators'
+import { DialogType } from '../dialogs/dialog-type'
 import { useContextMenu } from '../dom/use-context-menu'
+import { watchGameReplay } from '../games/action-creators'
 import {
   DayHeader,
   formatDayHeaderLabel,
@@ -71,11 +74,15 @@ import { useVirtuosoScrollMemory } from '../navigation/virtuoso-scroll-memory'
 import { useRefreshToken } from '../network/refresh-token'
 import { LoadingDotsArea } from '../progress/dots'
 import { useAppDispatch } from '../redux-hooks'
+import { GameNotPlayed } from '../shared-playlists/game-not-played'
+import { getSeriesFormatText } from '../shared-playlists/series-format-text'
 import { useSnackbarController } from '../snackbars/snackbar-overlay'
 import { CenteredContentContainer } from '../styles/centered-container'
 import { styledWithAttrs } from '../styles/styled-with-attrs'
 import { bodyLarge, bodyMedium, singleLine, titleLarge, titleSmall } from '../styles/typography'
 import { startReplay } from './action-creators'
+import { getHiddenSeriesMenuItems, HiddenLibrarySeries } from './hidden-library-series'
+import { getRailSnapshot, setRailSnapshot } from './rail-snapshot'
 import { useIsSbGameMissing } from './replay-hooks'
 import {
   getAddToPlaylistMenuItems,
@@ -83,7 +90,11 @@ import {
   ReplayInspector,
 } from './replay-inspector'
 import {
+  collapseHiddenSeries,
+  expandHiddenSeries,
+  getPositionPastRow,
   getReplayDisplayTeams,
+  getSeriesPosition,
   groupReplaysByDay,
   isManualPlaylistOrder,
   playersToDisplayTeams,
@@ -94,6 +105,7 @@ import {
   findNeighborOutside,
   getSelectedIds,
   LibrarySelection,
+  selectAllOf,
   selectOnly,
   selectRangeTo,
   toggleInSelection,
@@ -108,6 +120,7 @@ import {
   useRememberedLibraryView,
 } from './replay-library-urls'
 import { getBulkReplayActionMenuItems, ReplaySelectionSummary } from './replay-selection-summary'
+import { getSeriesReplayMenuItems, useSeriesReplays } from './series-replays'
 
 const ipcRenderer = new TypedIpcRenderer()
 
@@ -124,6 +137,7 @@ const WINDOW_MAX_AGE_MS = 30 * 60 * 1000
 
 interface ReplayListWindow {
   entries: ReadonlyArray<ReplayLibraryEntry>
+  hiddenEntries: ReadonlyArray<ReplayLibraryEntry>
   total: number | undefined
 }
 
@@ -134,19 +148,6 @@ const windowCache = createViewStateStore<ReplayListWindow>('replay-library', {
 const focusedIdCache = createViewStateStore<number>('replay-library-selection', {
   maxAgeMs: WINDOW_MAX_AGE_MS,
 })
-
-interface RailSnapshot {
-  status: ReplayLibraryStatus | undefined
-  backfill: ReplayBackfillProgress | undefined
-  playlists: ReadonlyArray<ReplayPlaylist>
-}
-
-// The rail's data (index counts, backfill progress, playlists) is library-wide rather than
-// per-visit, but it's fetched and owned by `ReplayLibrary`, which remounts on every view change
-// (keyed in `ReplaysRoot`). Seeding each mount from the previous instance's latest values keeps
-// the rail stable across that remount — without it, the rail would blank (counts at zero, playlist
-// rows gone) until the mount-time fetches answer. The fetches still run and replace the seed.
-let railSnapshot: RailSnapshot = { status: undefined, backfill: undefined, playlists: [] }
 
 /** A folder listing, tagged with the folder it was requested for (it may have resolved elsewhere). */
 interface RequestedFolderListing {
@@ -324,6 +325,20 @@ const CenteredState = styled.div`
   color: var(--theme-on-surface-variant);
 `
 
+const PlaylistHeader = styled.div`
+  padding: 0 0 8px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+`
+
+const PlaylistHeaderName = styled.div`
+  ${titleLarge};
+  ${singleLine};
+  min-width: 0;
+`
+
 const EmptyStateTitle = styled.div`
   ${titleLarge};
   color: var(--theme-on-surface);
@@ -393,6 +408,20 @@ const RowBookmarkButton = styled(IconButton)<{ $bookmarked: boolean }>`
   height: 40px;
 
   color: ${props => (props.$bookmarked ? 'var(--theme-amber)' : 'var(--theme-on-surface-variant)')};
+`
+
+// Virtuoso doesn't count margins towards the height of an item, so only padding can space these.
+const SeriesItem = styled.div<{ $isLast: boolean }>`
+  padding-bottom: ${props => (props.$isLast ? '16px' : '0')};
+`
+
+const SeriesHeading = styled.div`
+  cursor: pointer;
+`
+
+const SeriesRow = styled.div`
+  padding-left: 8px;
+  border-left: 2px solid var(--theme-outline-variant);
 `
 
 interface ReplayListEntryProps {
@@ -489,6 +518,17 @@ function ReplayListEntry({
   )
 }
 
+/** Returns the games of the replays that aren't in the user's folders. */
+function getRemoteGameIds(entries: ReadonlyArray<ReplayLibraryEntry>): string[] {
+  return entries.flatMap(e => (e.isRemote && e.sbGameId !== undefined ? [e.sbGameId] : []))
+}
+
+/** Returns whether all the replays are in the same best-of series. */
+function isOneSeries(entries: ReadonlyArray<ReplayLibraryEntry>): boolean {
+  const seriesId = entries.at(0)?.series?.id
+  return seriesId !== undefined && entries.every(e => e.series?.id === seriesId)
+}
+
 // ---- Main component --------------------------------------------------------------------------
 
 export interface ReplayLibraryProps {
@@ -511,18 +551,29 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
   const [entries, setEntries] = useState<ReadonlyArray<ReplayLibraryEntry> | undefined>(
     initialWindow?.entries,
   )
+  /**
+   * The replays of the playlist's series with hidden results. These are all of them, so that it's
+   * known which games were played no matter which replays are loaded or match the filters.
+   */
+  const [hiddenEntries, setHiddenEntries] = useState<ReadonlyArray<ReplayLibraryEntry>>(
+    initialWindow?.hiddenEntries ?? [],
+  )
+  /** The game that's selected in a series with hidden results. It may not have been played. */
+  const [hiddenGame, setHiddenGame] = useState<{ seriesId: string; index: number }>()
   const [total, setTotal] = useState<number | undefined>(initialWindow?.total)
   const [isLoadingNext, setIsLoadingNext] = useState(false)
-  const [status, setStatus] = useState<ReplayLibraryStatus | undefined>(() => railSnapshot.status)
+  const [status, setStatus] = useState<ReplayLibraryStatus | undefined>(
+    () => getRailSnapshot().status,
+  )
   const [backfill, setBackfill] = useState<ReplayBackfillProgress | undefined>(
-    () => railSnapshot.backfill,
+    () => getRailSnapshot().backfill,
   )
   // Set when the status query rejects, which in practice means the main-process replay library
   // service failed to start (e.g. the SQLite module couldn't load) and none of its IPC handlers are
   // registered — so every query would hang. We surface that instead of spinning forever.
   const [unavailable, setUnavailable] = useState(false)
   const [playlists, setPlaylists] = useState<ReadonlyArray<ReplayPlaylist>>(
-    () => railSnapshot.playlists,
+    () => getRailSnapshot().playlists,
   )
   // The latest folder listing to arrive. It stays on screen while the listing for a newly opened
   // folder is in flight, so moving between folders doesn't flash the rows empty.
@@ -564,6 +615,9 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
   const { onContextMenu: openRowContextMenu, contextMenuPopoverProps } = useContextMenu()
   const [addToPlaylistMenuOpen, openAddToPlaylistMenu, closeAddToPlaylistMenu] =
     usePopoverController()
+  // Whether the menu was opened for a whole series rather than for the selected one of its games.
+  const [isSeriesMenu, setIsSeriesMenu] = useState(false)
+  const { downloadSeries, saveSeries, isDownloading } = useSeriesReplays()
 
   // Guards against IPC responses for a query that's since been superseded by a `reset()` (e.g. the
   // user changed filters while a request was in flight).
@@ -734,6 +788,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
       ?.then(result => {
         if (epoch !== queryEpochRef.current || !result) return
         setEntries(result.entries)
+        setHiddenEntries(result.hiddenEntries ?? [])
         setTotal(result.total)
       })
       .catch(swallowNonBuiltins)
@@ -824,10 +879,8 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
 
     return () => {
       handleChanged.cancel()
-      // These channels are only ever listened to by this component, so removing all listeners is
-      // equivalent to (and simpler than) tracking each handler reference for removal.
-      ipcRenderer.removeAllListeners('replayLibraryChanged')
-      ipcRenderer.removeAllListeners('replayLibraryBackfillProgress')
+      ipcRenderer.removeListener('replayLibraryChanged', handleChanged)
+      ipcRenderer.removeListener('replayLibraryBackfillProgress', handleProgress)
     }
   }, [initialWindow])
 
@@ -901,7 +954,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
   // Mirrored on every change (rather than written through in each setter) so functional updates —
   // e.g. the optimistic bookmark-count bump in `setBookmarked` — are captured too.
   useEffect(() => {
-    railSnapshot = { status, backfill, playlists }
+    setRailSnapshot({ status, backfill, playlists })
   }, [status, backfill, playlists])
 
   useEffect(() => {
@@ -914,7 +967,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
     // the two entries expire together.
     return () => {
       if (entries !== undefined) {
-        windowCache.set(entryKey, { entries, total })
+        windowCache.set(entryKey, { entries, hiddenEntries, total })
       } else {
         // `reset()` (a filter/sort/view change) clears `entries` while replacing the URL in place
         // under the same visit key. If the user leaves before the first page under the new filters
@@ -922,7 +975,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
         windowCache.delete(entryKey)
       }
     }
-  }, [entryKey, entries, total])
+  }, [entryKey, entries, hiddenEntries, total])
 
   useEffect(() => {
     if (entryKey === undefined) {
@@ -939,21 +992,86 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
     }
   }, [entryKey, focusedId])
 
-  const loadedEntries = entries ?? []
+  const loadedEntries = collapseHiddenSeries(entries ?? [], hiddenEntries)
   const focusedEntry = loadedEntries.find(e => e.id === focusedId) ?? loadedEntries[0]
   const focusedIndex = focusedEntry ? loadedEntries.findIndex(e => e.id === focusedEntry.id) : -1
-  const focusedSbGameMissing = useIsSbGameMissing(focusedEntry?.sbGameId)
+  const getHiddenGames = (seriesId: string) => hiddenEntries.filter(e => e.series?.id === seriesId)
+  const focusedHiddenSeries = focusedEntry?.series?.isHidden ? focusedEntry.series : undefined
+  const focusedGameIndex =
+    focusedHiddenSeries && hiddenGame?.seriesId === focusedHiddenSeries.id ? hiddenGame.index : 0
+  // The replay that the focused row is about, if there is one: a series with hidden results has a
+  // single row, with games to choose from that may not have been played.
+  const activeEntry = focusedHiddenSeries
+    ? getHiddenGames(focusedHiddenSeries.id).at(focusedGameIndex)
+    : focusedEntry
+  const focusedSbGameMissing = useIsSbGameMissing(activeEntry?.sbGameId)
   const orderedIds = loadedEntries.map(e => e.id)
   const selectedIds = new Set(getSelectedIds(selection, orderedIds, focusedEntry?.id))
   const isMultiSelection = selectedIds.size > 1
   // What the row context menu, Delete and the selection summary act on: every selected row, which
   // for a single selection is just the focused one.
   const selectedEntries = loadedEntries.filter(e => selectedIds.has(e.id))
+  // Bookmarking or deleting the games of a series would give away how many there are.
+  const shownSelectedEntries = selectedEntries.filter(e => !e.series?.isHidden)
   const currentPlaylistName =
     view.kind === 'playlist' ? (playlists.find(p => p.id === view.id)?.name ?? '') : ''
 
+  // "Add to playlist" leaves out the playlists that already have everything selected.
+  const selectedTargetIds = expandHiddenSeries(selectedEntries, hiddenEntries)
+    .map(e => e.id)
+    .join(',')
+  const [fullPlaylists, setFullPlaylists] = useState<{
+    forIds: string
+    ids: ReadonlyArray<number>
+  }>()
+  useEffect(() => {
+    if (!selectedTargetIds) {
+      return () => {}
+    }
+
+    let canceled = false
+    ipcRenderer
+      .invoke('replayLibraryGetPlaylistsHoldingAll', selectedTargetIds.split(',').map(Number))
+      ?.then(ids => {
+        if (!canceled) {
+          setFullPlaylists({ forIds: selectedTargetIds, ids })
+        }
+      })
+      .catch(swallowNonBuiltins)
+
+    return () => {
+      canceled = true
+    }
+  }, [selectedTargetIds, changeToken])
+  const fullPlaylistIds = fullPlaylists?.forIds === selectedTargetIds ? fullPlaylists.ids : []
+  const addTargetPlaylists = playlists.filter(
+    p => !fullPlaylistIds.includes(p.id) && !(view.kind === 'playlist' && p.id === view.id),
+  )
+
   const watchEntry = (entry: ReplayLibraryEntry) => {
-    dispatch(startReplay({ path: entry.path, name: entry.fileName }))
+    if (!entry.isRemote) {
+      dispatch(startReplay({ path: entry.path, name: entry.fileName }))
+      return
+    }
+
+    dispatch(
+      watchGameReplay(entry.serverReplay, entry.sbGameId!, {
+        onSuccess: () => {},
+        onError: err => {
+          logger.error(`Error watching replay: ${getErrorStack(err)}`)
+          dispatch(
+            openSimpleDialog(
+              t('replays.watch.errorTitle', 'Error loading replay'),
+              err?.message ??
+                t(
+                  'replays.watch.errorBody',
+                  'There was a problem downloading or loading the replay. Please try again later.',
+                ),
+            ),
+          )
+        },
+      }),
+    )
   }
   const revealEntry = (entry: ReplayLibraryEntry) => {
     ipcRenderer.invoke('pathsShowItemInFolder', entry.path)?.catch(swallowNonBuiltins)
@@ -971,7 +1089,8 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
     }
   }
 
-  const trashEntries = (targets: ReadonlyArray<ReplayLibraryEntry>) => {
+  const trashEntries = (selected: ReadonlyArray<ReplayLibraryEntry>) => {
+    const targets = selected.filter(e => !e.isRemote)
     if (targets.length === 0) return
     const isBulk = targets.length > 1
     const targetIds = new Set(targets.map(e => e.id))
@@ -1065,6 +1184,39 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
     openRowContextMenu(event)
   }
 
+  const selectSeries = (seriesId: string) => {
+    setSelection(selectAllOf(loadedEntries.filter(e => e.series?.id === seriesId).map(e => e.id)))
+  }
+
+  const selectHiddenGame = (row: ReplayLibraryEntry, index: number) => {
+    setSelection(selectOnly(row.id))
+    setHiddenGame({ seriesId: row.series!.id, index })
+  }
+
+  const showSeriesResults = (seriesId: string) => {
+    if (view.kind !== 'playlist') return
+    ipcRenderer
+      .invoke('replayLibraryShowSeriesResults', view.id, seriesId)
+      ?.catch(swallowNonBuiltins)
+  }
+
+  /** Returns the items for getting a series' replays, if there are any that aren't in the folders. */
+  const getReplayItemsForSeries = (
+    seriesEntries: ReadonlyArray<ReplayLibraryEntry>,
+    closeMenu: () => void,
+  ) => {
+    const gameIds = getRemoteGameIds(seriesEntries)
+    return gameIds.length
+      ? getSeriesReplayMenuItems({
+          closeMenu,
+          isDownloading,
+          onDownload: () => downloadSeries(gameIds),
+          onSave: () => saveSeries(gameIds, !!seriesEntries[0].series?.isHidden),
+          t,
+        })
+      : []
+  }
+
   const setBookmarked = (targets: ReadonlyArray<ReplayLibraryEntry>, bookmarked: boolean) => {
     const isBulk = targets.length > 1
     // Unreadable replays aren't bookmarkable, and rows already in the requested state stay put.
@@ -1119,17 +1271,37 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
   const addToPlaylist = (
     playlistId: number,
     playlistName: string,
-    targets: ReadonlyArray<ReplayLibraryEntry>,
+    rows: ReadonlyArray<ReplayLibraryEntry>,
   ) => {
+    const targets = expandHiddenSeries(rows, hiddenEntries)
     if (targets.length === 0) return
     ipcRenderer
       .invoke(
         'replayLibraryAddToPlaylist',
         playlistId,
         targets.map(e => e.id),
+        view.kind === 'playlist' ? view.id : undefined,
       )
       ?.then(added => {
-        if (targets.length <= 1 || !added) return
+        if (!added.length) {
+          snackbarController.showSnackbar(
+            t('replays.addToPlaylist.alreadyIn', {
+              defaultValue: 'Already in {{playlist}}',
+              playlist: playlistName,
+            }),
+          )
+          return
+        }
+        if (rows.some(e => e.series?.isHidden)) {
+          snackbarController.showSnackbar(
+            t('replays.addToPlaylist.added', {
+              defaultValue: 'Added to {{playlist}}',
+              playlist: playlistName,
+            }),
+          )
+          return
+        }
+        if (targets.length <= 1) return
         snackbarController.showSnackbar(
           t('replays.library.bulk.addedToPlaylist', {
             defaultValue_one: 'Added {{count}} replay to {{playlist}}',
@@ -1142,10 +1314,11 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
       .catch(swallowNonBuiltins)
   }
 
-  const removeFromCurrentPlaylist = (targets: ReadonlyArray<ReplayLibraryEntry>) => {
+  const removeFromCurrentPlaylist = (rows: ReadonlyArray<ReplayLibraryEntry>) => {
+    const targets = expandHiddenSeries(rows, hiddenEntries)
     if (view.kind !== 'playlist' || targets.length === 0) return
     const playlistName = currentPlaylistName
-    moveSelectionOffOf(targets)
+    moveSelectionOffOf(rows)
     ipcRenderer
       .invoke(
         'replayLibraryRemoveFromPlaylist',
@@ -1153,6 +1326,15 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
         targets.map(e => e.id),
       )
       ?.then(() => {
+        if (rows.some(e => e.series?.isHidden)) {
+          snackbarController.showSnackbar(
+            t('replays.series.removedFromPlaylist', {
+              defaultValue: 'Removed from {{playlist}}',
+              playlist: playlistName,
+            }),
+          )
+          return
+        }
         if (targets.length <= 1) return
         snackbarController.showSnackbar(
           t('replays.library.bulk.removedFromPlaylist', {
@@ -1170,19 +1352,19 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
   // correct when the loaded list is the complete playlist in manual order (contiguous from offset
   // 0, ordered purely by position). Value filters break that: they subset the list, so a loaded
   // index no longer maps to a playlist position.
-  const canReorder = manualOrder && !hasActiveFilters
-  const moveFocusedBy = (delta: number) => {
-    if (view.kind !== 'playlist' || !canReorder || !focusedEntry || focusedIndex < 0) return
-    const toIndex = focusedIndex + delta
-    if (toIndex < 0 || toIndex >= (total ?? loadedEntries.length)) return
+  const canReorder = manualOrder && !hasActiveFilters && !focusedHiddenSeries
+  const hasMoreEntries = total !== undefined && entries !== undefined && entries.length < total
+  const canMoveUp = canReorder && focusedIndex > 0
+  const canMoveDown =
+    canReorder && focusedIndex >= 0 && (focusedIndex < loadedEntries.length - 1 || hasMoreEntries)
+  const moveFocusedBy = (delta: -1 | 1) => {
+    if (view.kind !== 'playlist' || !entries || !focusedEntry) return
+    if (delta < 0 ? !canMoveUp : !canMoveDown) return
+    const toIndex = getPositionPastRow(entries, loadedEntries, focusedIndex, delta)
     ipcRenderer
       .invoke('replayLibraryMovePlaylistEntry', view.id, focusedEntry.id, toIndex)
       ?.catch(swallowNonBuiltins)
   }
-
-  const canMoveUp = canReorder && focusedIndex > 0
-  const canMoveDown =
-    canReorder && focusedIndex >= 0 && focusedIndex < (total ?? loadedEntries.length) - 1
 
   const scrollToIndex = (index: number) => {
     // Only one of these lists is mounted at a time, so the other ref is null.
@@ -1241,6 +1423,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
           const existingIds = new Set((prev ?? []).map(e => e.id))
           return (prev ?? []).concat(result.entries.filter(e => !existingIds.has(e.id)))
         })
+        setHiddenEntries(result.hiddenEntries ?? [])
         setTotal(result.total)
       })
       .catch(swallowNonBuiltins)
@@ -1251,7 +1434,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
       })
   }
 
-  const hasNextData = entries === undefined || (total !== undefined && entries.length < total)
+  const hasNextData = entries === undefined || hasMoreEntries
 
   const clearAllFilters = () => {
     setDurationParam('')
@@ -1332,7 +1515,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
           ) {
             return false
           }
-          if (focusedEntry) watchEntry(focusedEntry)
+          if (activeEntry) watchEntry(activeEntry)
           return true
         }
       }
@@ -1348,7 +1531,38 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
   const renderRow = (index: number) => {
     const entry = loadedEntries[index]
     if (!entry) return null
-    return (
+
+    if (entry.series?.isHidden) {
+      const seriesId = entry.series.id
+      const hiddenGames = getHiddenGames(seriesId)
+      const gameIds = getRemoteGameIds(hiddenGames)
+      const isFocused = focusedEntry?.id === entry.id
+      return (
+        <HiddenLibrarySeries
+          entries={hiddenGames}
+          selectedIndex={isFocused ? focusedGameIndex : undefined}
+          computerLabel={computerLabel}
+          isDownloading={isDownloading}
+          onSelect={i => selectHiddenGame(entry, i)}
+          onGameContextMenu={(i, event) => {
+            selectHiddenGame(entry, i)
+            setIsSeriesMenu(false)
+            openRowContextMenu(event)
+          }}
+          onSeriesContextMenu={event => {
+            if (!isFocused || isMultiSelection) {
+              selectHiddenGame(entry, 0)
+            }
+            setIsSeriesMenu(true)
+            openRowContextMenu(event)
+          }}
+          onDownload={gameIds.length ? () => downloadSeries(gameIds) : undefined}
+          onShowResults={() => showSeriesResults(seriesId)}
+        />
+      )
+    }
+
+    const row = (
       <ReplayListEntry
         entry={entry}
         selected={selectedIds.has(entry.id)}
@@ -1361,6 +1575,26 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
         onToggleBookmark={toggleBookmark}
         onContextMenu={handleRowContextMenu}
       />
+    )
+
+    const seriesPosition = getSeriesPosition(loadedEntries, index)
+    return seriesPosition ? (
+      <SeriesItem $isLast={seriesPosition.isLast}>
+        {seriesPosition.isFirst ? (
+          <SeriesHeading
+            data-testid='series-heading'
+            onClick={() => selectSeries(entry.series!.id)}
+            onContextMenu={event => {
+              selectSeries(entry.series!.id)
+              openRowContextMenu(event)
+            }}>
+            <DayHeader label={getSeriesFormatText(t, seriesPosition)} />
+          </SeriesHeading>
+        ) : null}
+        <SeriesRow>{row}</SeriesRow>
+      </SeriesItem>
+    ) : (
+      row
     )
   }
 
@@ -1553,28 +1787,47 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
   // it doesn't flicker out and back in on filter/view changes, which briefly clear the entries.
   const showInspector = showReplayList && (entries === undefined || loadedEntries.length > 0)
 
+  const getFocusedSeriesMenuItems = (
+    closeMenu: () => void,
+    onOpenAddToPlaylist: (event: React.MouseEvent | KeyboardEvent) => void,
+  ) => {
+    const { id } = focusedHiddenSeries!
+    return getHiddenSeriesMenuItems({
+      closeMenu,
+      replayItems: getReplayItemsForSeries(getHiddenGames(id), closeMenu),
+      onShowResults: () => showSeriesResults(id),
+      onOpenAddToPlaylist,
+      onRemoveFromPlaylist: () => removeFromCurrentPlaylist([focusedEntry]),
+      t,
+    })
+  }
+
   let sidePanel: React.ReactNode = null
   if (showInspector && isMultiSelection) {
     sidePanel = (
       <ReplaySelectionSummary
-        entries={selectedEntries}
+        entries={shownSelectedEntries}
+        hiddenSeriesCount={selectedEntries.length - shownSelectedEntries.length}
         alignWithFirstRow={!useFlatList}
-        playlists={playlists}
+        playlists={addTargetPlaylists}
         inPlaylistView={view.kind === 'playlist'}
         onAddToPlaylist={(playlistId, playlistName) =>
           addToPlaylist(playlistId, playlistName, selectedEntries)
         }
         onRemoveFromPlaylist={() => removeFromCurrentPlaylist(selectedEntries)}
-        onSetBookmarked={bookmarked => setBookmarked(selectedEntries, bookmarked)}
-        onMoveToRecycleBin={() => trashEntries(selectedEntries)}
+        onSetBookmarked={bookmarked => setBookmarked(shownSelectedEntries, bookmarked)}
+        onMoveToRecycleBin={() => trashEntries(shownSelectedEntries)}
       />
     )
+  } else if (showInspector && focusedHiddenSeries && !activeEntry) {
+    sidePanel = <GameNotPlayed />
   } else if (showInspector) {
     sidePanel = (
       <ReplayInspector
-        entry={focusedEntry}
+        entry={activeEntry}
+        getHiddenSeriesItems={focusedHiddenSeries ? getFocusedSeriesMenuItems : undefined}
         alignWithFirstRow={!useFlatList}
-        playlists={playlists}
+        playlists={addTargetPlaylists}
         changeToken={changeToken}
         inPlaylistView={view.kind === 'playlist'}
         canReorder={canReorder}
@@ -1601,15 +1854,34 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
     rowMenu = (
       <MenuList dense={true}>
         {getBulkReplayActionMenuItems({
-          entries: selectedEntries,
+          entries: shownSelectedEntries,
+          seriesReplayItems: isOneSeries(selectedEntries)
+            ? getReplayItemsForSeries(selectedEntries, contextMenuPopoverProps.onDismiss)
+            : [],
           inPlaylistView: view.kind === 'playlist',
           closeMenu: contextMenuPopoverProps.onDismiss,
           onOpenAddToPlaylist: openAddToPlaylistMenu,
           onRemoveFromPlaylist: () => removeFromCurrentPlaylist(selectedEntries),
-          onSetBookmarked: bookmarked => setBookmarked(selectedEntries, bookmarked),
-          onMoveToRecycleBin: () => trashEntries(selectedEntries),
+          onSetBookmarked: bookmarked => setBookmarked(shownSelectedEntries, bookmarked),
+          onMoveToRecycleBin: () => trashEntries(shownSelectedEntries),
           t,
         })}
+      </MenuList>
+    )
+  } else if (focusedHiddenSeries) {
+    rowMenu = (
+      <MenuList dense={true}>
+        {activeEntry && !isSeriesMenu ? (
+          <MenuItem
+            icon={<MaterialIcon icon='play_arrow' />}
+            text={t('replays.library.watchReplay', 'Watch replay')}
+            onClick={() => {
+              contextMenuPopoverProps.onDismiss()
+              watchEntry(activeEntry)
+            }}
+          />
+        ) : null}
+        {getFocusedSeriesMenuItems(contextMenuPopoverProps.onDismiss, openAddToPlaylistMenu)}
       </MenuList>
     )
   } else if (focusedEntry) {
@@ -1640,6 +1912,12 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
           inPlaylistView: view.kind === 'playlist',
           closeMenu: contextMenuPopoverProps.onDismiss,
           onOpenAddToPlaylist: openAddToPlaylistMenu,
+          onOpenAddSeriesToPlaylist: focusedEntry.series
+            ? event => {
+                selectSeries(focusedEntry.series!.id)
+                openAddToPlaylistMenu(event)
+              }
+            : undefined,
           onRemoveFromPlaylist: () => removeFromCurrentPlaylist([focusedEntry]),
           onReveal: revealEntry,
           onMoveToRecycleBin: entry => trashEntries([entry]),
@@ -1757,6 +2035,28 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
           />
 
           <ListColumn>
+            {view.kind === 'playlist' && currentPlaylistName ? (
+              <PlaylistHeader>
+                <PlaylistHeaderName>{currentPlaylistName}</PlaylistHeaderName>
+                <TextButton
+                  label={t('replays.library.rail.editPlaylistPage', 'Write or edit page')}
+                  iconStart={<MaterialIcon icon='article' />}
+                  onClick={() =>
+                    dispatch(
+                      openDialog({
+                        type: DialogType.SharePlaylist,
+                        initData: {
+                          playlistId: view.id,
+                          name: currentPlaylistName,
+                          writePage: true,
+                        },
+                      }),
+                    )
+                  }
+                  testName='write-playlist-page-button'
+                />
+              </PlaylistHeader>
+            ) : null}
             {view.kind === 'folders' ? (
               <FolderHeader>
                 <FolderCrumbRow>
@@ -1827,7 +2127,7 @@ export function ReplayLibrary({ view }: ReplayLibraryProps) {
           {selectedEntries.length > 0 ? (
             <MenuList dense={true}>
               {getAddToPlaylistMenuItems({
-                playlists,
+                playlists: addTargetPlaylists,
                 closeMenu: closeAddToPlaylistMenu,
                 onAddToPlaylist: (playlistId, playlistName) =>
                   addToPlaylist(playlistId, playlistName, selectedEntries),

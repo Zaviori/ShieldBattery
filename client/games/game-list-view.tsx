@@ -21,7 +21,7 @@ import { createViewStateStore } from '../navigation/view-state-store'
 import { useVirtuosoScrollMemory } from '../navigation/virtuoso-scroll-memory'
 import { useAppSelector } from '../redux-hooks'
 import { bodyLarge } from '../styles/typography'
-import { navigateToGameResults } from './action-creators'
+import { navigateToGameResults, navigateToHiddenGameResults } from './action-creators'
 import {
   DayHeader,
   formatDayHeaderLabel,
@@ -42,7 +42,7 @@ import {
 import { GameListEntry } from './game-list-entry'
 import { GameRecordSidePanel } from './game-record-side-panel'
 import { SaveReplayMenuContent } from './save-replay-menu'
-import { useSpoilerFree } from './spoiler-free'
+import { useSpoilerFreeOn } from './spoiler-free'
 import { GameListSearchPage, useGameListSearch } from './use-game-list-search'
 import { FilterMemorySurface, useRememberedFilters } from './use-remembered-filters'
 
@@ -135,6 +135,8 @@ export interface GameListViewProps {
   showSourceFilter?: boolean
   /** Shows each human player's own reconciled result as a compact chip beside their name. */
   showResult?: boolean
+  /** Hides spoilers until the user asks to see them, even if they usually want to see them. */
+  hideResults?: boolean
   /**
    * Whose perspective rows and the side panel roster are ordered from: this user's team (or the
    * user) is listed first (match history only).
@@ -175,6 +177,7 @@ export function GameListView({
   showRankedCustom = false,
   showSourceFilter = false,
   showResult = false,
+  hideResults = false,
   forUserId,
   noResultsText,
   errorText,
@@ -253,7 +256,14 @@ export function GameListView({
 
   // Remembered per-user and shared across the replay library, games page, match history, and league
   // games: hides the game length and (where shown) the match result — both spoilers — from list rows.
-  const [spoilerFree, setSpoilerFree] = useSpoilerFree()
+  const [spoilerFree, setSpoilerFree] = useSpoilerFreeOn(hideResults)
+  const viewResults = (gameId: string) => {
+    if (hideResults && spoilerFree) {
+      navigateToHiddenGameResults(gameId)
+    } else {
+      navigateToGameResults(gameId)
+    }
+  }
 
   const { onContextMenu, contextMenuPopoverProps } = useContextMenu()
   const [saveMenuOpen, openSaveMenu, closeSaveMenu] = usePopoverController()
@@ -389,7 +399,7 @@ export function GameListView({
           if (!selectedGame) {
             return false
           }
-          navigateToGameResults(selectedGame.id)
+          viewResults(selectedGame.id)
           return true
         }
       }
@@ -497,8 +507,8 @@ export function GameListView({
           forUserId={forUserId}
           spoilerFree={spoilerFree}
           selected={game.id === selectedGame?.id}
-          onClick={compactLayout ? gameId => navigateToGameResults(gameId) : setSelectedId}
-          onDoubleClick={compactLayout ? undefined : gameId => navigateToGameResults(gameId)}
+          onClick={compactLayout ? viewResults : setSelectedId}
+          onDoubleClick={compactLayout ? undefined : viewResults}
           onContextMenu={(gameId, event) => {
             setSelectedId(gameId)
             onContextMenu(event)
@@ -579,7 +589,7 @@ export function GameListView({
             forUserId={forUserId}
             spoilerFree={spoilerFree}
             alignWithFirstRow={sortIsDateBased}
-            onViewResults={gameId => navigateToGameResults(gameId)}
+            onViewResults={viewResults}
           />
         ) : null}
       </BodyRow>
@@ -590,6 +600,7 @@ export function GameListView({
             game={selectedGame}
             onDismiss={contextMenuPopoverProps.onDismiss}
             onOpenSaveMenu={openSaveMenu}
+            onViewResults={viewResults}
           />
         </Popover>
       ) : null}

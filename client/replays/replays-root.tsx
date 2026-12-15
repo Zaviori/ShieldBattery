@@ -1,14 +1,36 @@
 import { lazy, useLayoutEffect } from 'react'
-import { useLocation } from 'wouter'
+import { useLocation, useRoute } from 'wouter'
 import { OnlyInAppPage } from '../download/only-in-app'
 import { replace } from '../navigation/routing'
-import { encodeViewPathname, parseViewPathname } from './replay-library-urls'
+import { BROWSE_PLAYLISTS_PATH, encodeViewPathname, parseViewPathname } from './replay-library-urls'
 
 const LoadableReplayLibrary = lazy(async () => ({
   default: (await import('./replay-library')).ReplayLibrary,
 }))
 
+const LoadableBrowsePlaylists = lazy(async () => ({
+  default: (await import('./browse-playlists-page')).BrowsePlaylistsPage,
+}))
+const LoadablePublicPlaylists = lazy(async () => ({
+  default: (await import('../shared-playlists/public-playlists-page')).PublicPlaylistsPage,
+}))
+
 export function ReplaysRoot() {
+  const [pathname] = useLocation()
+  const normalizedPathname = pathname.replace(/\/+$/, '')
+  const [isBrowsing, browseParams] = useRoute(`${BROWSE_PLAYLISTS_PATH}/:playlistId?`)
+
+  if (IS_ELECTRON && isBrowsing) {
+    return <LoadableBrowsePlaylists openPlaylistId={browseParams.playlistId} />
+  }
+  // The library only exists in the app, so browsing is what the web has to show for `/replays`.
+  if (!IS_ELECTRON && (isBrowsing || normalizedPathname === '/replays')) {
+    return <LoadablePublicPlaylists />
+  }
+  return <ReplayLibraryRoot />
+}
+
+function ReplayLibraryRoot() {
   const [pathname] = useLocation()
   const view = parseViewPathname(pathname)
   const canonicalPathname = encodeViewPathname(view)
