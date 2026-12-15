@@ -1,5 +1,6 @@
 import { MatchmakingBanReason } from '../../../common/matchmaking'
 import { ModerationAction, ModerationActionKind } from '../../../common/moderation-actions'
+import { BanReasonKind } from '../../../common/users/ban-reasons'
 import { RestrictionKind, RestrictionReason } from '../../../common/users/restrictions'
 import { SbUserId } from '../../../common/users/sb-user-id'
 import { BanSource } from '../../../common/users/user-network'
@@ -86,6 +87,37 @@ function microseconds(time: SqlTemplate): SqlTemplate {
   return sql`(EXTRACT(EPOCH FROM ${time}) * 1000000)::int8`
 }
 
+/** Narrows the feed to actions on, or by, specific accounts. */
+interface FeedFilters {
+  /**
+   * The account the actions were taken on. Matches actions applied to it directly and those that
+   * spread from it to linked accounts.
+   */
+  userId?: SbUserId
+  /** The account that took the actions. Kinds without a recorded actor never match. */
+  moderatorId?: SbUserId
+}
+
+/**
+ * Builds the conditions for `filters` to be added to a per-kind query's `WHERE` clause, given the
+ * expressions for its target, origin and actor columns. Nothing is added for unset filters.
+ */
+function filterConditions(
+  { userId, moderatorId }: FeedFilters,
+  columns: { target: SqlTemplate; cascadedFrom: SqlTemplate; actor: SqlTemplate },
+): SqlTemplate {
+  let conditions = sql``
+  if (userId !== undefined) {
+    conditions = conditions.append(
+      sql` AND (${columns.target} = ${userId} OR ${columns.cascadedFrom} = ${userId})`,
+    )
+  }
+  if (moderatorId !== undefined) {
+    conditions = conditions.append(sql` AND ${columns.actor} = ${moderatorId}`)
+  }
+  return conditions
+}
+
 function usToMs(timeUs: bigint): number {
   return Number(timeUs / 1000n)
 }
@@ -98,6 +130,7 @@ async function queryBans(
   client: DbClient,
   cursor: FeedPosition | undefined,
   banSource: BanSource | undefined,
+  filters: FeedFilters,
   limit: number,
 ): Promise<FeedEntry[]> {
   const kind = ModerationActionKind.Ban
@@ -108,16 +141,25 @@ async function queryBans(
     end_time: Date
     banned_by: SbUserId | null
     reason: string | null
+    reason_kind: BanReasonKind | null
+    admin_notes: string | null
     source: BanSource
     cascaded_from: SbUserId | null
     game_id: string | null
+    game_report_id: string | null
     unbanned_at: Date | null
   }>(sql`
     SELECT b.id, b.user_id, ${microseconds(BAN_START)} AS time_us, ${BAN_END} AS end_time,
-      b.banned_by, b.reason, b.source, b.cascaded_from, b.game_id, b.unbanned_at
+      b.banned_by, b.reason, b.reason_kind, b.admin_notes, b.source, b.cascaded_from, b.game_id,
+      b.game_report_id, b.unbanned_at
     FROM user_bans b
     WHERE ${afterCursor(kind, BAN_START, sql`b.id`, 'uuid', cursor)}
       AND (${banSource ?? null}::text IS NULL OR b.source = ${banSource ?? null})
+      ${filterConditions(filters, {
+        target: sql`b.user_id`,
+        cascadedFrom: sql`b.cascaded_from`,
+        actor: sql`b.banned_by`,
+      })}
     ORDER BY b.start_time DESC, b.id DESC
     LIMIT ${limit}
   `)
@@ -134,9 +176,12 @@ async function queryBans(
         endTime: Number(row.end_time),
         bannedBy: row.banned_by ?? undefined,
         reason: row.reason ?? undefined,
+        reasonKind: row.reason_kind ?? undefined,
+        adminNotes: row.admin_notes ?? undefined,
         source: row.source,
         cascadedFrom: row.cascaded_from ?? undefined,
         gameId: row.game_id ?? undefined,
+        gameReportId: row.game_report_id ?? undefined,
         unbannedAt: row.unbanned_at ? Number(row.unbanned_at) : undefined,
       },
     }
@@ -147,6 +192,7 @@ async function queryUnbans(
   client: DbClient,
   cursor: FeedPosition | undefined,
   banSource: BanSource | undefined,
+  filters: FeedFilters,
   limit: number,
 ): Promise<FeedEntry[]> {
   const kind = ModerationActionKind.Unban
@@ -166,6 +212,11 @@ async function queryUnbans(
     WHERE b.unbanned_at IS NOT NULL
       AND ${afterCursor(kind, time, sql`b.id`, 'uuid', cursor)}
       AND (${banSource ?? null}::text IS NULL OR b.source = ${banSource ?? null})
+      ${filterConditions(filters, {
+        target: sql`b.user_id`,
+        cascadedFrom: sql`b.cascaded_from`,
+        actor: sql`b.unbanned_by`,
+      })}
     ORDER BY b.unbanned_at DESC, b.id DESC
     LIMIT ${limit}
   `)
@@ -192,6 +243,7 @@ async function queryRestrictions(
   client: DbClient,
   cursor: FeedPosition | undefined,
   restrictionKind: RestrictionKind | undefined,
+  filters: FeedFilters,
   limit: number,
 ): Promise<FeedEntry[]> {
   const kind = ModerationActionKind.Restriction
@@ -206,13 +258,21 @@ async function queryRestrictions(
     reason: RestrictionReason | null
     admin_notes: string | null
     cascaded_from: SbUserId | null
+    game_id: string | null
+    game_report_id: string | null
     lifted_at: Date | null
   }>(sql`
     SELECT r.id, r.user_id, ${microseconds(time)} AS time_us, r.kind, r.end_time, r.restricted_by,
-      r.reason, r.admin_notes, r.cascaded_from, r.lifted_at
+      r.reason, r.admin_notes, r.cascaded_from, r.game_id,
+      r.game_report_id, r.lifted_at
     FROM user_restrictions r
     WHERE ${afterCursor(kind, time, sql`r.id`, 'uuid', cursor)}
       AND (${restrictionKind ?? null}::restriction_kind IS NULL OR r.kind = ${restrictionKind ?? null})
+      ${filterConditions(filters, {
+        target: sql`r.user_id`,
+        cascadedFrom: sql`r.cascaded_from`,
+        actor: sql`r.restricted_by`,
+      })}
     ORDER BY r.start_time DESC, r.id DESC
     LIMIT ${limit}
   `)
@@ -232,6 +292,8 @@ async function queryRestrictions(
         reason: row.reason ?? undefined,
         adminNotes: row.admin_notes ?? undefined,
         cascadedFrom: row.cascaded_from ?? undefined,
+        gameId: row.game_id ?? undefined,
+        gameReportId: row.game_report_id ?? undefined,
         liftedAt: row.lifted_at ? Number(row.lifted_at) : undefined,
       },
     }
@@ -242,6 +304,7 @@ async function queryRestrictionLifts(
   client: DbClient,
   cursor: FeedPosition | undefined,
   restrictionKind: RestrictionKind | undefined,
+  filters: FeedFilters,
   limit: number,
 ): Promise<FeedEntry[]> {
   const kind = ModerationActionKind.RestrictionLift
@@ -261,6 +324,11 @@ async function queryRestrictionLifts(
     WHERE r.lifted_at IS NOT NULL
       AND ${afterCursor(kind, time, sql`r.id`, 'uuid', cursor)}
       AND (${restrictionKind ?? null}::restriction_kind IS NULL OR r.kind = ${restrictionKind ?? null})
+      ${filterConditions(filters, {
+        target: sql`r.user_id`,
+        cascadedFrom: sql`r.cascaded_from`,
+        actor: sql`r.lifted_by`,
+      })}
     ORDER BY r.lifted_at DESC, r.id DESC
     LIMIT ${limit}
   `)
@@ -286,6 +354,7 @@ async function queryRestrictionLifts(
 async function queryMatchmakingBans(
   client: DbClient,
   cursor: FeedPosition | undefined,
+  userId: SbUserId | undefined,
   limit: number,
 ): Promise<FeedEntry[]> {
   const kind = ModerationActionKind.MatchmakingBan
@@ -305,6 +374,7 @@ async function queryMatchmakingBans(
     FROM matchmaking_bans m
     WHERE m.triggered_by IS NOT NULL
       AND ${afterCursor(kind, time, sql`m.triggered_by`, 'int4', cursor)}
+      ${userId !== undefined ? sql`AND m.triggered_by = ${userId}` : sql``}
     ORDER BY m.created_at DESC, m.triggered_by DESC, m.id
     LIMIT ${limit}
   `)
@@ -328,42 +398,51 @@ async function queryMatchmakingBans(
 
 /**
  * Retrieves a page of moderation actions of the given kinds, newest first, starting after `cursor`
- * (if specified).
+ * (if specified). Matchmaking bans have no actor, so none are returned when `moderatorId` is set.
  */
 export async function getModerationActions({
   kinds,
   banSource,
   restrictionKind,
+  userId,
+  moderatorId,
   cursor,
   limit,
 }: {
   kinds: ReadonlySet<ModerationActionKind>
   banSource?: BanSource
   restrictionKind?: RestrictionKind
+  userId?: SbUserId
+  moderatorId?: SbUserId
   cursor?: string
   limit: number
 }): Promise<{ actions: ModerationAction[]; nextCursor?: string }> {
   const position = cursor !== undefined ? decodeModerationCursor(cursor) : undefined
   // Each kind is fetched one past the page size so we know whether a further page exists
   const queryLimit = limit + 1
+  const filters: FeedFilters = { userId, moderatorId }
 
   const entries = await withDbClient(async client => {
     const results: FeedEntry[] = []
     // These run one at a time since they share a client
     if (kinds.has(ModerationActionKind.Ban)) {
-      results.push(...(await queryBans(client, position, banSource, queryLimit)))
+      results.push(...(await queryBans(client, position, banSource, filters, queryLimit)))
     }
     if (kinds.has(ModerationActionKind.Unban)) {
-      results.push(...(await queryUnbans(client, position, banSource, queryLimit)))
+      results.push(...(await queryUnbans(client, position, banSource, filters, queryLimit)))
     }
     if (kinds.has(ModerationActionKind.Restriction)) {
-      results.push(...(await queryRestrictions(client, position, restrictionKind, queryLimit)))
+      results.push(
+        ...(await queryRestrictions(client, position, restrictionKind, filters, queryLimit)),
+      )
     }
     if (kinds.has(ModerationActionKind.RestrictionLift)) {
-      results.push(...(await queryRestrictionLifts(client, position, restrictionKind, queryLimit)))
+      results.push(
+        ...(await queryRestrictionLifts(client, position, restrictionKind, filters, queryLimit)),
+      )
     }
-    if (kinds.has(ModerationActionKind.MatchmakingBan)) {
-      results.push(...(await queryMatchmakingBans(client, position, queryLimit)))
+    if (kinds.has(ModerationActionKind.MatchmakingBan) && moderatorId === undefined) {
+      results.push(...(await queryMatchmakingBans(client, position, userId, queryLimit)))
     }
     return results
   })

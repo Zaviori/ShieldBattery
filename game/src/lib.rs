@@ -63,6 +63,8 @@ mod frame_timing;
 mod game_state;
 mod game_thread;
 #[cfg(debug_assertions)]
+mod group_recall_probe;
+#[cfg(debug_assertions)]
 mod hotkey_order_probe;
 mod http;
 mod http_proxy;
@@ -355,6 +357,7 @@ pub extern "C" fn OnInject() {
         frame_timing::init_from_env();
         input_latency_probe::init_from_env();
         hotkey_order_probe::init_from_env();
+        group_recall_probe::init_from_env();
     }
     unsafe {
         let init_helper = load_init_helper().expect("Unable to load sb_init.dll");
@@ -435,6 +438,10 @@ unsafe extern "C" fn scr_init(image: *mut u8) {
     unsafe {
         bw.post_async_init();
     }
+    // SC:R sets up its renderer, swap chain included, once this returns. Watching for that swap
+    // chain takes a DXGI factory, which another thread has been making since the settings arrived
+    // and may not have finished.
+    frame_pacing::wait_for_swap_chain_watch();
 }
 
 static SELF_HANDLE: AtomicUsize = AtomicUsize::new(0);

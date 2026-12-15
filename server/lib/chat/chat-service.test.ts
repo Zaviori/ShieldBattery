@@ -12,6 +12,7 @@ import {
   DetailedChannelInfo,
   GetChannelHistoryServerResponse,
   JoinedChannelInfo,
+  LARGE_CHANNEL_USER_COUNT,
   makeSbChannelId,
   SbChannelId,
   ServerChatMessageType,
@@ -31,17 +32,20 @@ import {
 } from '../../../common/users/availability'
 import { SbUser } from '../../../common/users/sb-user'
 import { makeSbUserId, SbUserId } from '../../../common/users/sb-user-id'
+import { StaffActionKind } from '../../../common/users/staff-actions'
 import { DbClient } from '../db'
 import { UNIQUE_VIOLATION } from '../db/pg-error-codes'
 import transact from '../db/transaction'
 import { ImageService } from '../images/image-service'
 import { rollOutcome } from '../messaging/roll-outcome'
+import { recordStaffAction } from '../moderation/staff-action-models'
 import NotificationService from '../notifications/notification-service'
 import { createFakeNotificationService } from '../notifications/testing/notification-service'
 import { AvailabilityService } from '../users/availability-service'
 import { MIN_IDENTIFIER_MATCHES } from '../users/client-ids'
 import { RestrictionService } from '../users/restriction-service'
 import { FakeAvailabilityService } from '../users/testing/availability-service'
+import { findUserById } from '../users/user-model'
 import { RequestSessionLookup } from '../websockets/session-lookup'
 import { UserSocketsManager } from '../websockets/socket-groups'
 import {
@@ -67,6 +71,7 @@ import {
   getChannelBans,
   getChannelInfo,
   getChannelInfos,
+  getChannelMemberIds,
   getChannelMessageAuthor,
   getChannelMessageSentTime,
   getChannelsForUser,
@@ -136,6 +141,9 @@ const AWAY_AVAILABILITY: AvailabilityInfo = {
 }
 
 vi.mock('../messaging/roll-outcome', () => ({ rollOutcome: vi.fn() }))
+vi.mock('../moderation/staff-action-models', () => ({
+  recordStaffAction: vi.fn(),
+}))
 vi.mock('../models/permissions')
 vi.mock('../users/user-identifiers')
 
@@ -143,15 +151,18 @@ const mockRestrictionService = {
   isRestricted: vi.fn().mockResolvedValue(false),
 } as any as RestrictionService
 
-const { user1, user2 } = vi.hoisted(() => ({
+const { user1, user2, user3 } = vi.hoisted(() => ({
   user1: { id: 1 as SbUserId, name: 'USER_NAME_1', created: 1577836800000 } as SbUser,
   user2: { id: 2 as SbUserId, name: 'USER_NAME_2', created: 1577836800000 } as SbUser,
+  user3: { id: 3 as SbUserId, name: 'USER_NAME_3', created: 1577836800000 } as SbUser,
 }))
 
 vi.mock('../users/user-model', () => {
-  const USERS_BY_ID: ReadonlyMap<SbUserId, SbUser> = new Map([user1, user2].map(u => [u.id, u]))
+  const USERS_BY_ID: ReadonlyMap<SbUserId, SbUser> = new Map(
+    [user1, user2, user3].map(u => [u.id, u]),
+  )
   const USERS_BY_NAME: ReadonlyMap<string, SbUser> = new Map(
-    [user1, user2].map(u => [u.name.toLowerCase(), u]),
+    [user1, user2, user3].map(u => [u.name.toLowerCase(), u]),
   )
 
   return {
@@ -201,6 +212,7 @@ vi.mock('./chat-models', async () => {
     removeBannedIdentifiersFromChannel: vi.fn(),
     getChannelInfo: vi.fn(),
     getChannelInfos: vi.fn().mockResolvedValue([]),
+    getChannelMemberIds: vi.fn().mockResolvedValue([]),
     getModeratorIdsForChannels: vi.fn().mockResolvedValue(new Map()),
     findChannelByName: vi.fn(),
     findChannelsByName: vi.fn().mockResolvedValue([]),
@@ -546,7 +558,6 @@ describe('chat/chat-service', () => {
 
   describe('handleNewUser', () => {
     test('subscribes user to their joined channels', async () => {
-      const user3: SbUser = { id: 3 as SbUserId, name: 'USER_NAME_3', created: 1577836800000 }
       const user3ShieldBatteryChannelEntry = { ...user1ShieldBatteryChannelEntry, userId: user3.id }
       const user3TestChannelEntry = { ...user1TestChannelEntry, userId: user3.id }
 
@@ -597,8 +608,28 @@ describe('chat/chat-service', () => {
       )
     })
 
+    test('subscribes a user whose record fails to load without announcing them', async () => {
+      asMockedFunction(getChannelsForUser).mockResolvedValue([
+        { ...user1TestChannelEntry, userId: user3.id },
+      ])
+      asMockedFunction(findUserById).mockRejectedValueOnce(new Error('lookup failed'))
+
+      const client3 = connector.connectClient(user3, 'USER3_CLIENT_ID')
+      await new Promise(resolve => setTimeout(resolve, 20))
+      asMockedFunction(getChannelsForUser).mockResolvedValue([])
+
+      expect(nydus.subscribeClient).toHaveBeenCalledWith(client3, getChannelPath(testChannel.id), {
+        action: 'initActiveUsers',
+        activeUserIds: [user3.id],
+        availabilities: [],
+      })
+      expect(nydus.publish).not.toHaveBeenCalledWith(
+        getChannelPath(testChannel.id),
+        expect.objectContaining({ action: 'userActive2' }),
+      )
+    })
+
     test("announces a connecting user's non-default availability and lists it for others", async () => {
-      const user3: SbUser = { id: 3 as SbUserId, name: 'USER_NAME_3', created: 1577836800000 }
       asMockedFunction(getChannelsForUser).mockResolvedValue([
         { ...user1TestChannelEntry, userId: user3.id },
       ])
@@ -613,6 +644,7 @@ describe('chat/chat-service', () => {
       expect(nydus.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
         action: 'userActive2',
         userId: user3.id,
+        user: user3,
         availability: AWAY_AVAILABILITY,
       })
       expect(nydus.subscribeClient).toHaveBeenCalledWith(client3, getChannelPath(testChannel.id), {
@@ -625,7 +657,6 @@ describe('chat/chat-service', () => {
 
   describe('availability changes', () => {
     async function connectUser3ToTestChannel() {
-      const user3: SbUser = { id: 3 as SbUserId, name: 'USER_NAME_3', created: 1577836800000 }
       asMockedFunction(getChannelsForUser).mockResolvedValue([
         { ...user1TestChannelEntry, userId: user3.id },
       ])
@@ -1478,9 +1509,19 @@ describe('chat/chat-service', () => {
       const renamedChannel = { ...testChannel, name: 'renamed' }
       updateChannelMock.mockResolvedValue(renamedChannel)
 
-      const result = await chatService.renameChannel(testChannel.id, 'renamed')
+      const result = await chatService.renameChannel(testChannel.id, 'renamed', user1.id)
 
-      expect(updateChannelMock).toHaveBeenCalledWith(testChannel.id, { name: 'renamed' })
+      expect(getChannelInfo).toHaveBeenCalledWith(testChannel.id, dbClient, { forUpdate: true })
+      expect(updateChannelMock).toHaveBeenCalledWith(testChannel.id, { name: 'renamed' }, dbClient)
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChannelRename,
+          actorId: user1.id,
+          channelId: testChannel.id,
+          details: { previousName: testChannel.name, newName: 'renamed' },
+        },
+        dbClient,
+      )
       expect(result.channelInfo.name).toBe('renamed')
       expect(client1.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
         action: 'edit',
@@ -1495,25 +1536,46 @@ describe('chat/chat-service', () => {
         Object.assign(new Error('duplicate'), { code: UNIQUE_VIOLATION }),
       )
 
-      await expect(chatService.renameChannel(testChannel.id, 'taken')).rejects.toMatchObject({
+      await expect(
+        chatService.renameChannel(testChannel.id, 'taken', user1.id),
+      ).rejects.toMatchObject({
         code: ChatServiceErrorCode.ChannelNameTaken,
       })
+      expect(recordStaffAction).not.toHaveBeenCalled()
+    })
+
+    test('records nothing for a rename to the name the channel already has', async () => {
+      updateChannelMock.mockResolvedValue(testChannel)
+
+      const result = await chatService.renameChannel(testChannel.id, testChannel.name, user1.id)
+
+      expect(updateChannelMock).toHaveBeenCalledWith(
+        testChannel.id,
+        { name: testChannel.name },
+        dbClient,
+      )
+      expect(recordStaffAction).not.toHaveBeenCalled()
+      expect(result.channelInfo.name).toBe(testChannel.name)
     })
 
     test("refuses to rename a channel that doesn't exist", async () => {
       asMockedFunction(getChannelInfo).mockResolvedValue(undefined)
 
-      await expect(chatService.renameChannel(testChannel.id, 'renamed')).rejects.toMatchObject({
+      await expect(
+        chatService.renameChannel(testChannel.id, 'renamed', user1.id),
+      ).rejects.toMatchObject({
         code: ChatServiceErrorCode.ChannelNotFound,
       })
       expect(updateChannelMock).not.toHaveBeenCalled()
+      expect(recordStaffAction).not.toHaveBeenCalled()
     })
 
     test('closes a channel, removing its members and owner', async () => {
+      asMockedFunction(getChannelInfo).mockResolvedValue({ ...testChannel, ownerId: user2.id })
       const closedChannel = { ...testChannel, closed: true, ownerId: undefined, userCount: 0 }
       updateChannelMock.mockResolvedValue(closedChannel)
 
-      const result = await chatService.closeChannel(testChannel.id)
+      const result = await chatService.closeChannel(testChannel.id, user1.id)
 
       expect(deleteInviteLinksForChannel).toHaveBeenCalledWith(testChannel.id, dbClient)
       expect(getChannelInfo).toHaveBeenCalledWith(testChannel.id, dbClient, { forUpdate: true })
@@ -1521,6 +1583,15 @@ describe('chat/chat-service', () => {
       expect(updateChannelMock).toHaveBeenCalledWith(
         testChannel.id,
         { closed: true, ownerId: null },
+        dbClient,
+      )
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChannelClose,
+          actorId: user1.id,
+          channelId: testChannel.id,
+          details: { channelName: testChannel.name, previousOwnerId: user2.id },
+        },
         dbClient,
       )
       expect(result.channelInfo.closed).toBe(true)
@@ -1545,18 +1616,23 @@ describe('chat/chat-service', () => {
       const closedChannel = { ...testChannel, closed: true }
       asMockedFunction(getChannelInfo).mockResolvedValue(closedChannel)
 
-      const result = await chatService.closeChannel(testChannel.id)
+      const result = await chatService.closeChannel(testChannel.id, user1.id)
 
       expect(removeAllUsersFromChannelMock).not.toHaveBeenCalled()
       expect(updateChannelMock).not.toHaveBeenCalled()
+      expect(recordStaffAction).not.toHaveBeenCalled()
       expect(result.channelInfo.closed).toBe(true)
     })
 
     test('refuses to close or delete the channel new users join', async () => {
-      await expect(chatService.closeChannel(shieldBatteryChannel.id)).rejects.toMatchObject({
+      await expect(
+        chatService.closeChannel(shieldBatteryChannel.id, user1.id),
+      ).rejects.toMatchObject({
         code: ChatServiceErrorCode.CannotRemoveInitialChannel,
       })
-      await expect(chatService.deleteChannel(shieldBatteryChannel.id)).rejects.toMatchObject({
+      await expect(
+        chatService.deleteChannel(shieldBatteryChannel.id, user1.id),
+      ).rejects.toMatchObject({
         code: ChatServiceErrorCode.CannotRemoveInitialChannel,
       })
 
@@ -1568,10 +1644,27 @@ describe('chat/chat-service', () => {
       asMockedFunction(getChannelInfo).mockResolvedValue({ ...testChannel, closed: true })
       updateChannelMock.mockResolvedValue(testChannel)
 
-      const result = await chatService.reopenChannel(testChannel.id)
+      const result = await chatService.reopenChannel(testChannel.id, user1.id)
 
       expect(deleteInviteLinksForChannel).toHaveBeenCalledWith(testChannel.id, dbClient)
       expect(updateChannelMock).toHaveBeenCalledWith(testChannel.id, { closed: false }, dbClient)
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChannelReopen,
+          actorId: user1.id,
+          channelId: testChannel.id,
+          details: { channelName: testChannel.name },
+        },
+        dbClient,
+      )
+      expect(result.channelInfo.closed).toBe(false)
+    })
+
+    test('leaves an open channel as it is when reopened', async () => {
+      const result = await chatService.reopenChannel(testChannel.id, user1.id)
+
+      expect(updateChannelMock).not.toHaveBeenCalled()
+      expect(recordStaffAction).not.toHaveBeenCalled()
       expect(result.channelInfo.closed).toBe(false)
     })
 
@@ -1579,11 +1672,20 @@ describe('chat/chat-service', () => {
       const officialChannel = { ...testChannel, official: true }
       asMockedFunction(getChannelInfo).mockResolvedValue(officialChannel)
 
-      await chatService.deleteChannel(testChannel.id)
+      await chatService.deleteChannel(testChannel.id, user1.id)
 
       expect(deleteInviteLinksForChannel).toHaveBeenCalledWith(testChannel.id, dbClient)
       expect(removeAllUsersFromChannelMock).toHaveBeenCalledWith(testChannel.id, dbClient)
       expect(deleteChannel).toHaveBeenCalledWith(testChannel.id, dbClient)
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChannelDelete,
+          actorId: user1.id,
+          channelId: testChannel.id,
+          details: { channelName: testChannel.name },
+        },
+        dbClient,
+      )
       expect(client2.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
         action: 'channelRemoved',
       })
@@ -1601,10 +1703,11 @@ describe('chat/chat-service', () => {
     test("refuses to delete a channel that doesn't exist", async () => {
       asMockedFunction(getChannelInfo).mockResolvedValue(undefined)
 
-      await expect(chatService.deleteChannel(testChannel.id)).rejects.toMatchObject({
+      await expect(chatService.deleteChannel(testChannel.id, user1.id)).rejects.toMatchObject({
         code: ChatServiceErrorCode.ChannelNotFound,
       })
       expect(deleteChannel).not.toHaveBeenCalled()
+      expect(recordStaffAction).not.toHaveBeenCalled()
     })
   })
 
@@ -2716,6 +2819,94 @@ describe('chat/chat-service', () => {
     })
   })
 
+  describe('removeUserFromAllChannels', () => {
+    const removeUserFromChannelMock = asMockedFunction(removeUserFromChannel)
+
+    test('removes an offline user from each of their channels, passing on ownership', async () => {
+      await joinUserToChannel(
+        user2,
+        testChannel,
+        user2TestChannelEntry,
+        joinUser2TestChannelMessage,
+      )
+      asMockedFunction(getChannelsForUser).mockResolvedValueOnce([
+        { ...user1ShieldBatteryChannelEntry, userId: user3.id },
+        { ...user1TestChannelEntry, userId: user3.id },
+      ])
+      removeUserFromChannelMock
+        .mockResolvedValueOnce({ userWasRemoved: true })
+        .mockResolvedValueOnce({ userWasRemoved: true, newOwnerId: user2.id })
+
+      await expect(chatService.removeUserFromAllChannels(user3.id)).resolves.toBe(2)
+
+      expect(getChannelsForUser).toHaveBeenCalledWith(user3.id)
+      expect(removeUserFromChannelMock).toHaveBeenCalledWith(user3.id, shieldBatteryChannel.id)
+      expect(removeUserFromChannelMock).toHaveBeenCalledWith(user3.id, testChannel.id)
+      expect(deleteInviteLinksCreatedBy).toHaveBeenCalledWith({
+        channelId: shieldBatteryChannel.id,
+        userId: user3.id,
+      })
+      expect(deleteInviteLinksCreatedBy).toHaveBeenCalledWith({
+        channelId: testChannel.id,
+        userId: user3.id,
+      })
+      expect(nydus.publish).toHaveBeenCalledWith(getChannelPath(shieldBatteryChannel.id), {
+        action: 'leave2',
+        userId: user3.id,
+        newOwnerId: undefined,
+        time: SERVER_NOW.getTime(),
+      })
+      expect(client2.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
+        action: 'leave2',
+        userId: user3.id,
+        newOwnerId: user2.id,
+        time: SERVER_NOW.getTime(),
+      })
+    })
+
+    test('unsubscribes an online user from the channels they were removed from', async () => {
+      await joinUserToChannel(
+        user1,
+        testChannel,
+        user1TestChannelEntry,
+        joinUser1TestChannelMessage,
+      )
+      await joinUserToChannel(
+        user2,
+        testChannel,
+        user2TestChannelEntry,
+        joinUser2TestChannelMessage,
+      )
+      asMockedFunction(getChannelsForUser).mockResolvedValueOnce([user1TestChannelEntry])
+      removeUserFromChannelMock.mockResolvedValueOnce({ userWasRemoved: true })
+
+      await chatService.removeUserFromAllChannels(user1.id)
+
+      expect(client2.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
+        action: 'leave2',
+        userId: user1.id,
+        newOwnerId: undefined,
+        time: SERVER_NOW.getTime(),
+      })
+      await expectMessageWasNotReceived(user2, testChannel, client1)
+      expect(client1.unsubscribe).toHaveBeenCalledWith(getChannelUserPath(testChannel.id, user1.id))
+    })
+
+    test("doesn't announce or count a removal another request already made", async () => {
+      asMockedFunction(getChannelsForUser).mockResolvedValueOnce([
+        { ...user1TestChannelEntry, userId: user3.id },
+      ])
+      removeUserFromChannelMock.mockResolvedValueOnce({ userWasRemoved: false })
+
+      await expect(chatService.removeUserFromAllChannels(user3.id)).resolves.toBe(0)
+
+      expect(nydus.publish).not.toHaveBeenCalledWith(
+        getChannelPath(testChannel.id),
+        expect.objectContaining({ action: 'leave2' }),
+      )
+    })
+  })
+
   describe('moderateUser', () => {
     const removeUserFromChannelMock = asMockedFunction(removeUserFromChannel)
 
@@ -2784,7 +2975,18 @@ describe('chat/chat-service', () => {
 
     describe('when moderating channel', () => {
       const expectItWorks = async () => {
-        expect(removeUserFromChannelMock).toHaveBeenCalledWith(user2.id, testChannel.id)
+        expect(removeUserFromChannelMock).toHaveBeenCalledWith(user2.id, testChannel.id, dbClient)
+        expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+          {
+            kind: StaffActionKind.ChannelKick,
+            actorId: user1.id,
+            targetUserId: user2.id,
+            channelId: testChannel.id,
+            reason: undefined,
+            details: { channelName: testChannel.name },
+          },
+          dbClient,
+        )
         expect(deleteInviteLinksCreatedBy).toHaveBeenCalledWith({
           channelId: testChannel.id,
           userId: user2.id,
@@ -3077,6 +3279,76 @@ describe('chat/chat-service', () => {
         })
       })
 
+      test('records the reason given for a kick', async () => {
+        mockChannelEntries(
+          testChannel,
+          [user1.id, user1TestChannelEntry],
+          [user2.id, user2TestChannelEntry],
+        )
+
+        await chatService.moderateUser(
+          testChannel.id,
+          user1.id,
+          user2.id,
+          ChannelModerationAction.Kick,
+          SERVER_MODERATOR,
+          'MODERATION_REASON',
+        )
+
+        expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            kind: StaffActionKind.ChannelKick,
+            reason: 'MODERATION_REASON',
+          }),
+          dbClient,
+        )
+      })
+
+      test('records nothing for a kick of a user who was already removed', async () => {
+        mockChannelEntries(
+          testChannel,
+          [user1.id, user1TestChannelEntry],
+          [user2.id, user2TestChannelEntry],
+        )
+        removeUserFromChannelMock.mockResolvedValue({ userWasRemoved: false })
+
+        await chatService.moderateUser(
+          testChannel.id,
+          user1.id,
+          user2.id,
+          ChannelModerationAction.Kick,
+          SERVER_MODERATOR,
+        )
+
+        expect(removeUserFromChannelMock).toHaveBeenCalledWith(user2.id, testChannel.id, dbClient)
+        expect(recordStaffAction).not.toHaveBeenCalled()
+      })
+
+      test('fails a kick whose record could not be written', async () => {
+        mockChannelEntries(
+          testChannel,
+          [user1.id, user1TestChannelEntry],
+          [user2.id, user2TestChannelEntry],
+        )
+        asMockedFunction(recordStaffAction).mockRejectedValueOnce(new Error('log write failed'))
+
+        await expect(
+          chatService.moderateUser(
+            testChannel.id,
+            user1.id,
+            user2.id,
+            ChannelModerationAction.Kick,
+            SERVER_MODERATOR,
+          ),
+        ).rejects.toThrow('log write failed')
+
+        expect(client1.publish).not.toHaveBeenCalledWith(
+          getChannelPath(testChannel.id),
+          expect.objectContaining({ action: ChannelModerationAction.Kick }),
+        )
+        expect(notificationService.addNotification).not.toHaveBeenCalled()
+      })
+
       test('should ban user if moderation action is "Ban"', async () => {
         const banUserFromChannelMock = asMockedFunction(banUserFromChannel)
         const banAllIdentifiersFromChannelMock = asMockedFunction(banAllIdentifiersFromChannel)
@@ -3112,6 +3384,19 @@ describe('chat/chat-service', () => {
           },
           dbClient,
         )
+        // The ban is recorded with the ban itself; removing the banned user isn't recorded again
+        expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+          {
+            kind: StaffActionKind.ChannelBan,
+            actorId: user1.id,
+            targetUserId: user2.id,
+            channelId: testChannel.id,
+            reason: 'MODERATION_REASON',
+            details: { channelName: testChannel.name },
+          },
+          dbClient,
+        )
+        expect(removeUserFromChannelMock).toHaveBeenCalledWith(user2.id, testChannel.id)
         expect(deleteInviteLinksCreatedBy).toHaveBeenCalledWith({
           channelId: testChannel.id,
           userId: user2.id,
@@ -3270,7 +3555,17 @@ describe('chat/chat-service', () => {
 
       await chatService.transferOwnership(testChannel.id, user1.id, user2.id, REGULAR_USER)
 
-      expect(transferChannelOwnershipMock).toHaveBeenCalledWith(testChannel.id, user2.id)
+      expect(transferChannelOwnershipMock).toHaveBeenCalledWith(testChannel.id, user2.id, dbClient)
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChannelOwnershipTransfer,
+          actorId: user1.id,
+          targetUserId: user2.id,
+          channelId: testChannel.id,
+          details: { channelName: testChannel.name, previousOwnerId: user1.id },
+        },
+        dbClient,
+      )
       expect(client1.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
         action: 'ownerChanged',
         newOwnerId: user2.id,
@@ -3294,7 +3589,17 @@ describe('chat/chat-service', () => {
 
       await chatService.transferOwnership(testChannel.id, user1.id, user2.id, SERVER_MODERATOR)
 
-      expect(transferChannelOwnershipMock).toHaveBeenCalledWith(testChannel.id, user2.id)
+      expect(transferChannelOwnershipMock).toHaveBeenCalledWith(testChannel.id, user2.id, dbClient)
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChannelOwnershipTransfer,
+          actorId: user1.id,
+          targetUserId: user2.id,
+          channelId: testChannel.id,
+          details: { channelName: testChannel.name, previousOwnerId: makeSbUserId(3) },
+        },
+        dbClient,
+      )
       expect(client2.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
         action: 'ownerChanged',
         newOwnerId: user2.id,
@@ -3319,6 +3624,7 @@ describe('chat/chat-service', () => {
         getChannelPath(testChannel.id),
         expect.objectContaining({ action: 'ownerChanged' }),
       )
+      expect(recordStaffAction).not.toHaveBeenCalled()
     })
   })
 
@@ -3595,9 +3901,39 @@ describe('chat/chat-service', () => {
       userId,
       messageType: ServerChatMessageType.TextMessage,
     })
+    const messageSent = new Date('2026-09-30T12:00:00.000Z')
+    const deletedTextMessageBy = (userId: SbUserId) => ({
+      userId,
+      sent: messageSent,
+      data: { type: ServerChatMessageType.TextMessage, text: 'Hello World!' },
+    })
+    const expectDeleteRecorded = ({
+      authorId,
+      channelName = ownedTestChannel.name,
+      message = deletedTextMessageBy(authorId).data,
+    }: {
+      authorId: SbUserId
+      channelName?: string
+      message?: Record<string, unknown>
+    }) => {
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChatMessageDelete,
+          actorId: user1.id,
+          targetUserId: authorId,
+          channelId: testChannel.id,
+          messageId,
+          details: { channelName, sentAt: Number(messageSent), message },
+        },
+        dbClient,
+      )
+    }
+    const expectDeleteNotRecorded = () => {
+      expect(recordStaffAction).not.toHaveBeenCalled()
+    }
 
     const expectItWorks = () => {
-      expect(deleteChannelMessage).toHaveBeenCalledWith(messageId, testChannel.id)
+      expect(deleteChannelMessage).toHaveBeenCalledWith(messageId, testChannel.id, dbClient)
       expect(client1.publish).toHaveBeenCalledWith(getChannelPath(testChannel.id), {
         action: 'messageDeleted',
         messageId,
@@ -3620,6 +3956,7 @@ describe('chat/chat-service', () => {
       )
       asMockedFunction(getChannelInfo).mockResolvedValue(ownedTestChannel)
       asMockedFunction(getChannelMessageAuthor).mockResolvedValue(textMessageBy(user2.id))
+      asMockedFunction(deleteChannelMessage).mockResolvedValue(deletedTextMessageBy(user2.id))
     })
 
     const deleteAs = (isServerModerator: boolean) =>
@@ -3633,10 +3970,44 @@ describe('chat/chat-service', () => {
     test('works for a server moderator without any channel checks', async () => {
       asMockedFunction(getUserChannelEntryForUser).mockResolvedValue(null)
       asMockedFunction(getChannelMessageAuthor).mockResolvedValue(textMessageBy(ownerId))
+      asMockedFunction(deleteChannelMessage).mockResolvedValue(deletedTextMessageBy(ownerId))
+      asMockedFunction(getChannelInfo).mockClear()
 
       await deleteAs(SERVER_MODERATOR)
 
       expectItWorks()
+      // The channel's name for the record is read in the transaction, since nothing else needed it
+      expect(getChannelInfo).toHaveBeenCalledExactlyOnceWith(testChannel.id, dbClient)
+      expectDeleteRecorded({ authorId: ownerId })
+    })
+
+    test('records nothing for a server moderator deleting their own text message', async () => {
+      asMockedFunction(deleteChannelMessage).mockResolvedValue(deletedTextMessageBy(user1.id))
+
+      await deleteAs(SERVER_MODERATOR)
+
+      expectItWorks()
+      expectDeleteNotRecorded()
+    })
+
+    test('records nothing for a server moderator deleting a message that does not exist', async () => {
+      asMockedFunction(deleteChannelMessage).mockResolvedValue(undefined)
+
+      await deleteAs(SERVER_MODERATOR)
+
+      expectItWorks()
+      expectDeleteNotRecorded()
+    })
+
+    test('fails a delete whose record could not be written', async () => {
+      asMockedFunction(recordStaffAction).mockRejectedValueOnce(new Error('log write failed'))
+
+      await expect(deleteAs(SERVER_MODERATOR)).rejects.toThrow('log write failed')
+
+      expect(client1.publish).not.toHaveBeenCalledWith(getChannelPath(testChannel.id), {
+        action: 'messageDeleted',
+        messageId,
+      })
     })
 
     test('throws if not in channel', async () => {
@@ -3663,11 +4034,13 @@ describe('chat/chat-service', () => {
 
     test('works for a member without moderation permissions on their own text message', async () => {
       asMockedFunction(getChannelMessageAuthor).mockResolvedValue(textMessageBy(user1.id))
+      asMockedFunction(deleteChannelMessage).mockResolvedValue(deletedTextMessageBy(user1.id))
       mockChannelEntries(testChannel, [user1.id, user1TestChannelEntry])
 
       await deleteAs(REGULAR_USER)
 
       expectItWorks()
+      expectDeleteNotRecorded()
     })
 
     test('throws for a member without moderation permissions on their own join message', async () => {
@@ -3700,10 +4073,36 @@ describe('chat/chat-service', () => {
         [user1.id, user1TestChannelEntry],
         [user2.id, moderatorEntry(user2TestChannelEntry, { editPermissions: true })],
       )
+      asMockedFunction(getChannelInfo).mockClear()
 
       await deleteAs(REGULAR_USER)
 
       expectItWorks()
+      // The channel info loaded for the permission checks supplies the name
+      expect(getChannelInfo).toHaveBeenCalledExactlyOnceWith(testChannel.id)
+      expectDeleteRecorded({ authorId: user2.id })
+    })
+
+    test('records the channel owner deleting their own join message', async () => {
+      asMockedFunction(getChannelInfo).mockResolvedValue({ ...testChannel, ownerId: user1.id })
+      asMockedFunction(getChannelMessageAuthor).mockResolvedValue({
+        userId: user1.id,
+        messageType: ServerChatMessageType.JoinChannel,
+      })
+      asMockedFunction(deleteChannelMessage).mockResolvedValue({
+        userId: user1.id,
+        sent: messageSent,
+        data: { type: ServerChatMessageType.JoinChannel },
+      })
+      mockChannelEntries(testChannel, [user1.id, user1TestChannelEntry])
+
+      await deleteAs(REGULAR_USER)
+
+      expectItWorks()
+      expectDeleteRecorded({
+        authorId: user1.id,
+        message: { type: ServerChatMessageType.JoinChannel },
+      })
     })
 
     for (const permission of ['kick', 'ban', 'editPermissions'] as const) {
@@ -3717,6 +4116,7 @@ describe('chat/chat-service', () => {
         await deleteAs(REGULAR_USER)
 
         expectItWorks()
+        expectDeleteRecorded({ authorId: user2.id })
       })
     }
 
@@ -3733,6 +4133,7 @@ describe('chat/chat-service', () => {
 
     test('works for a moderator on their own message', async () => {
       asMockedFunction(getChannelMessageAuthor).mockResolvedValue(textMessageBy(user1.id))
+      asMockedFunction(deleteChannelMessage).mockResolvedValue(deletedTextMessageBy(user1.id))
       mockChannelEntries(testChannel, [
         user1.id,
         moderatorEntry(user1TestChannelEntry, { kick: true }),
@@ -3741,6 +4142,7 @@ describe('chat/chat-service', () => {
       await deleteAs(REGULAR_USER)
 
       expectItWorks()
+      expectDeleteNotRecorded()
     })
 
     test("throws for a moderator on the channel owner's message", async () => {
@@ -4404,68 +4806,102 @@ describe('chat/chat-service', () => {
       asMockedFunction(getUsersForChannel).mockResolvedValue([user1, user2])
     })
 
-    describe('when an admin', () => {
-      test('works when not in channel', async () => {
-        asMockedFunction(getUserChannelEntryForUser).mockResolvedValue(null)
+    test('throws when not in channel', async () => {
+      asMockedFunction(getUserChannelEntryForUser).mockResolvedValue(null)
 
-        const result = await chatService.getChannelUsers({
-          channelId: testChannel.id,
-          userId: user1.id,
-          isAdmin: true,
-        })
-
-        expect(result).toEqual([user1, user2])
-      })
-
-      test('works when in channel', async () => {
-        await joinUserToChannel(
-          user1,
-          testChannel,
-          user1TestChannelEntry,
-          joinUser1TestChannelMessage,
-        )
-
-        const result = await chatService.getChannelUsers({
-          channelId: testChannel.id,
-          userId: user1.id,
-          isAdmin: true,
-        })
-
-        expect(result).toEqual([user1, user2])
+      await expect(
+        chatService.getChannelUsers({ channelId: testChannel.id, userId: user1.id }),
+      ).rejects.toMatchObject({
+        code: ChatServiceErrorCode.NotInChannel,
+        message: 'Must be in a channel to retrieve user list',
       })
     })
 
-    describe('when not an admin', () => {
-      test('should throw when not in channel', async () => {
-        asMockedFunction(getUserChannelEntryForUser).mockResolvedValue(null)
-
-        await expect(
-          chatService.getChannelUsers({
-            channelId: testChannel.id,
-            userId: user1.id,
-            isAdmin: false,
-          }),
-        ).rejects.toThrowErrorMatchingInlineSnapshot(
-          `[Error: Must be in a channel to retrieve user list]`,
-        )
+    test('returns every member of a small channel', async () => {
+      asMockedFunction(getChannelInfo).mockResolvedValue({
+        ...testChannel,
+        userCount: LARGE_CHANNEL_USER_COUNT,
       })
 
-      test('works when in channel', async () => {
-        await joinUserToChannel(
-          user1,
-          testChannel,
-          user1TestChannelEntry,
-          joinUser1TestChannelMessage,
-        )
+      const result = await chatService.getChannelUsers({
+        channelId: testChannel.id,
+        userId: user1.id,
+      })
 
-        const result = await chatService.getChannelUsers({
+      expect(result).toEqual({ users: [user1, user2], onlineOnly: false })
+    })
+
+    test('returns only the active members of a large channel without reading the rest', async () => {
+      asMockedFunction(getChannelInfo).mockResolvedValue({
+        ...testChannel,
+        userCount: LARGE_CHANNEL_USER_COUNT + 1,
+      })
+      asMockedFunction(getChannelsForUser).mockResolvedValue([
+        { ...user1TestChannelEntry, userId: user3.id },
+      ])
+      connector.connectClient(user3, 'USER3_CLIENT_ID')
+      await new Promise(resolve => setTimeout(resolve, 20))
+      asMockedFunction(getChannelsForUser).mockResolvedValue([])
+
+      const result = await chatService.getChannelUsers({
+        channelId: testChannel.id,
+        userId: user1.id,
+      })
+
+      expect(result).toEqual({ users: [user3], onlineOnly: true })
+      expect(getUsersForChannel).not.toHaveBeenCalled()
+    })
+
+    test('returns an empty online-only list for a large channel with nobody active', async () => {
+      asMockedFunction(getChannelInfo).mockResolvedValue({
+        ...testChannel,
+        userCount: LARGE_CHANNEL_USER_COUNT + 1,
+      })
+
+      const result = await chatService.getChannelUsers({
+        channelId: testChannel.id,
+        userId: user1.id,
+      })
+
+      expect(result).toEqual({ users: [], onlineOnly: true })
+      expect(getUsersForChannel).not.toHaveBeenCalled()
+    })
+
+    test('throws when the channel no longer exists', async () => {
+      asMockedFunction(getChannelInfo).mockResolvedValue(undefined)
+
+      await expect(
+        chatService.getChannelUsers({ channelId: testChannel.id, userId: user1.id }),
+      ).rejects.toMatchObject({ code: ChatServiceErrorCode.ChannelNotFound })
+    })
+  })
+
+  describe('getChannelMembership', () => {
+    test('throws when not in channel', async () => {
+      asMockedFunction(getUserChannelEntryForUser).mockResolvedValue(null)
+
+      await expect(
+        chatService.getChannelMembership({
           channelId: testChannel.id,
           userId: user1.id,
-          isAdmin: false,
-        })
+          userIds: [user2.id],
+        }),
+      ).rejects.toMatchObject({ code: ChatServiceErrorCode.NotInChannel })
+      expect(getChannelMemberIds).not.toHaveBeenCalled()
+    })
 
-        expect(result).toEqual([user1, user2])
+    test('returns the asked-about users that are members', async () => {
+      asMockedFunction(getUserChannelEntryForUser).mockResolvedValue(user1TestChannelEntry)
+      asMockedFunction(getChannelMemberIds).mockResolvedValue([user2.id])
+
+      const result = await chatService.getChannelMembership({
+        channelId: testChannel.id,
+        userId: user1.id,
+        userIds: [user2.id, user3.id],
       })
+
+      expect(result).toEqual({ memberIds: [user2.id] })
+      expect(getChannelMemberIds).toHaveBeenCalledWith(testChannel.id, [user2.id, user3.id])
     })
   })
 
@@ -5050,9 +5486,11 @@ describe('chat/chat-service', () => {
       removeBannedIdentifiersFromChannel,
     )
 
+    const banTime = new Date('2026-09-01T12:00:00.000Z')
+
     beforeEach(() => {
       asMockedFunction(getChannelInfo).mockResolvedValue(testChannel)
-      unbanUserFromChannelMock.mockResolvedValue(true)
+      unbanUserFromChannelMock.mockResolvedValue({ bannedBy: user3.id, reason: 'spam', banTime })
     })
 
     test("should throw if channel doesn't exist", async () => {
@@ -5119,7 +5557,7 @@ describe('chat/chat-service', () => {
         ...user1TestChannelEntry,
         channelPermissions: { ...channelPermissions, ban: true },
       })
-      unbanUserFromChannelMock.mockResolvedValue(false)
+      unbanUserFromChannelMock.mockResolvedValue(undefined)
 
       await expect(
         chatService.unbanUser({
@@ -5131,6 +5569,7 @@ describe('chat/chat-service', () => {
       ).rejects.toThrowErrorMatchingInlineSnapshot(`[Error: User is not banned]`)
 
       expect(removeBannedIdentifiersFromChannelMock).not.toHaveBeenCalled()
+      expect(recordStaffAction).not.toHaveBeenCalled()
       expect(notificationService.addNotification).not.toHaveBeenCalled()
     })
 
@@ -5154,6 +5593,21 @@ describe('chat/chat-service', () => {
       )
       expect(removeBannedIdentifiersFromChannelMock).toHaveBeenCalledWith(
         { channelId: testChannel.id, targetId: user2.id },
+        dbClient,
+      )
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: StaffActionKind.ChannelUnban,
+          actorId: user1.id,
+          targetUserId: user2.id,
+          channelId: testChannel.id,
+          details: {
+            channelName: testChannel.name,
+            bannedBy: user3.id,
+            banReason: 'spam',
+            banTime: Number(banTime),
+          },
+        },
         dbClient,
       )
       expect(notificationService.addNotification).toHaveBeenCalledWith({
@@ -5208,6 +5662,31 @@ describe('chat/chat-service', () => {
       )
       expect(removeBannedIdentifiersFromChannelMock).toHaveBeenCalledWith(
         { channelId: testChannel.id, targetId: user2.id },
+        dbClient,
+      )
+    })
+
+    test('records the lifted ban without a banner or reason when it had none', async () => {
+      asMockedFunction(getUserChannelEntryForUser).mockResolvedValue(null)
+      unbanUserFromChannelMock.mockResolvedValue({ banTime })
+
+      await chatService.unbanUser({
+        channelId: testChannel.id,
+        userId: user1.id,
+        targetId: user2.id,
+        isServerModerator: SERVER_MODERATOR,
+      })
+
+      expect(recordStaffAction).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: StaffActionKind.ChannelUnban,
+          details: {
+            channelName: testChannel.name,
+            bannedBy: undefined,
+            banReason: undefined,
+            banTime: Number(banTime),
+          },
+        }),
         dbClient,
       )
     })

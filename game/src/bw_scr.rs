@@ -71,6 +71,7 @@ mod bw_hash_table;
 mod bw_vector;
 mod chat;
 mod chat_history;
+mod client_sprite_pool;
 mod cloaked_unit_drawing;
 mod console;
 mod dialog_hook;
@@ -97,9 +98,11 @@ mod replay_skins;
 mod replay_vision_choice;
 mod sdf_cache;
 mod selection;
+pub(crate) mod sent_group_changes;
 mod shader_replaces;
 mod skin_map;
 mod sound;
+pub(crate) mod sprite_image_pools;
 mod sprite_unit_map;
 mod stat_txt;
 mod terrain_color;
@@ -299,6 +302,9 @@ pub struct BwScr {
     free_fow_sprites: LinkedList<bw::FowSprite>,
     free_images: LinkedList<bw::Image>,
     free_orders: LinkedList<bw::Order>,
+    /// The sprite and image records fog sprites and the UI's pylon power fields take while the
+    /// game keeps them out of the simulation's pools.
+    client_sprite_pool: client_sprite_pool::ClientSpritePool,
 
     uses_new_join_param_variant: bool,
 
@@ -394,6 +400,8 @@ pub struct BwScr {
     do_next_queued_order: VirtualAddress,
     order_attack_unit: VirtualAddress,
     check_unit_resources_and_supply: VirtualAddress,
+    check_order_requirements: VirtualAddress,
+    check_tech_use_requirements: VirtualAddress,
     unit_cost_cache: UnitCostCache,
     game_command_lengths: Vec<u32>,
     prism_pixel_shaders: Vec<VirtualAddress>,
@@ -452,6 +460,14 @@ pub struct BwScr {
     /// The function that shows a line of game information text (a player leaving or being
     /// eliminated), or `None` if analysis could not find it.
     show_game_message: Option<VirtualAddress>,
+    /// The function that recalls one of the local player's control groups, or `None` if analysis
+    /// could not find it. Hooked so that a recall selects what a group change still on its way to
+    /// the simulation leaves the group holding (see [`BwScr::recall_selection_hotkey`]).
+    activate_selection_hotkey: Option<VirtualAddress>,
+    /// The function that moves the view to one of the local player's control groups and then
+    /// recalls it, or `None` if analysis could not find it. Hooked for the same reason as the
+    /// recall, since it reads the group's units for itself before recalling them.
+    center_and_activate_selection_hotkey: Option<VirtualAddress>,
     /// The function that starts and stops the game's own unit follow for a watcher, `(unit,
     /// toggle)`, or `None` if analysis could not find it. Hooked so that [`BwScr::follow_unit`]
     /// follows instead.
@@ -2826,16 +2842,20 @@ impl BwScr {
     /// A frozen copy of `unit`'s sprite and images, as SC:R's own fog sprite of it holds them.
     ///
     /// SC:R draws the copy at elevation 4, with each image's draw function back to its images.dat
-    /// default (a cloaked building is remembered uncloaked) and its iscript cleared. The images the
-    /// UI links onto sprites from pools of its own (selection circles, health bars and building
-    /// placement overlays) are left out, along with the sprite flags saying it shows them: nothing
-    /// selects a fog sprite.
+    /// default (a cloaked building is remembered uncloaked) and its iscript cleared.
     pub(crate) unsafe fn remembered_look(&self, unit: Unit) -> RememberedLook {
         unsafe { self.copy_unit_sprite(unit, true) }
     }
 
-    /// A copy of `unit`'s sprite and images, either exactly as they are or, `like_fog_sprite`, as
+    /// A copy of `unit`'s sprite and images, either as they are or, `like_fog_sprite`, as
     /// [`Self::remembered_look`] describes.
+    ///
+    /// Either way the images the UI links onto sprites from pools of its own (selection circles,
+    /// health bars and building placement overlays) are left out, along with the sprite flags
+    /// saying it shows them, as SC:R leaves them out of its own fog sprites. A fog sprite made
+    /// from a copy that kept them would hold them as images of the pool fog sprites come from,
+    /// and SC:R, going by the flags and the image ids, would free those to the UI's pools when it
+    /// takes the fog sprite away.
     unsafe fn copy_unit_sprite(&self, unit: Unit, like_fog_sprite: bool) -> RememberedLook {
         /// images.dat's field for an image's draw function.
         const IMAGES_DAT_DRAWFUNC: u32 = 5;
@@ -2849,15 +2869,15 @@ impl BwScr {
                 last_image: null_mut(),
                 ..std::ptr::read(in_sprite)
             };
+            sprite.flags &= !SPRITE_SELECTION_VISUALS;
             if like_fog_sprite {
                 sprite.elevation_level = 4;
-                sprite.flags &= !SPRITE_SELECTION_VISUALS;
             }
             let mut images = SmallVec::new();
             let mut main_image = None;
             let mut in_image = (*in_sprite).first_image;
             while !in_image.is_null() {
-                if !like_fog_sprite || !self.is_ui_image(in_image) {
+                if !self.is_ui_image(in_image) {
                     if in_image == (*in_sprite).main_image {
                         main_image = Some(images.len());
                     }
@@ -2908,17 +2928,33 @@ impl BwScr {
             // (Though allocation failure is an edge case that likely never gets actually hit or
             // tested :/)
             let free_fow_sprites = self.free_fow_sprites.resolve();
-            let free_sprites = self.free_sprites.resolve();
-            let free_images = self.free_images.resolve();
+            let free_lists = self.fog_sprite_free_lists();
             let fow = free_fow_sprites.alloc()?;
-            let sprite = free_sprites.alloc()?;
+            let Some(sprite) = free_lists.sprites.alloc() else {
+                if free_lists.private {
+                    self.note_client_sprite_pool_exhausted(client_sprite_pool::PoolKind::Sprites);
+                }
+                return None;
+            };
             let mut images: SmallVec<[bw::list::Allocation<bw::Image>; 8]> = SmallVec::new();
+            // A private record keeps its own index, which no shared record has.
+            let own_index = (*sprite.value()).index;
             *sprite.value() = scr::Sprite {
                 visibility_mask: 0xff,
                 ..std::ptr::read(&look.sprite)
             };
+            if free_lists.private {
+                (*sprite.value()).index = own_index;
+            }
             for (i, in_image) in look.images.iter().enumerate() {
-                let image = free_images.alloc()?;
+                let Some(image) = free_lists.images.alloc() else {
+                    if free_lists.private {
+                        self.note_client_sprite_pool_exhausted(
+                            client_sprite_pool::PoolKind::Images,
+                        );
+                    }
+                    return None;
+                };
                 *image.value() = bw::Image {
                     parent: sprite.value() as *mut bw::Sprite,
                     ..std::ptr::read(in_image)
@@ -2972,13 +3008,11 @@ impl BwScr {
     }
 
     /// Takes every fog sprite of a player's building (players 0 to 7) off the map, returning it,
-    /// its sprite and its images to SC:R's free lists. Neutral fog sprites stay.
+    /// its sprite and its images to the free lists they came from. Neutral fog sprites stay.
     pub(crate) unsafe fn remove_player_fow_sprites(&self) {
         unsafe {
             let fow_list = self.active_fow_sprites.resolve();
             let free_fow_sprites = self.free_fow_sprites.resolve();
-            let free_sprites = self.free_sprites.resolve();
-            let free_images = self.free_images.resolve();
             let mut fow = *fow_list.start;
             while !fow.is_null() {
                 let next = (*fow).next;
@@ -2989,14 +3023,14 @@ impl BwScr {
                     let mut image = (*sprite).first_image;
                     while !image.is_null() {
                         let next_image = (*image).next;
-                        free_images.add(image);
+                        self.image_free_list_of(image).add(image);
                         image = next_image;
                     }
                     (*sprite).main_image = null_mut();
                     (*sprite).first_image = null_mut();
                     (*sprite).last_image = null_mut();
                     sprite_list.remove(sprite);
-                    free_sprites.add(sprite);
+                    self.sprite_free_list_of(sprite).add(sprite);
                     fow_list.remove(fow);
                     free_fow_sprites.add(fow);
                 }
@@ -3201,6 +3235,7 @@ impl BwScr {
         crate::replay_seek::reset_for_game_init();
         crate::remembered_buildings::reset_for_game_init();
         crate::rollback_live::reset_for_game_init();
+        sent_group_changes::reset();
         crate::frame_timing::reset();
         crate::frame_pacing::reset();
         self.detection_status_copy.lock().clear();
@@ -4666,15 +4701,119 @@ impl BwScr {
             let Some(worker) = worker else {
                 return false;
             };
-            self.engine_select(&[worker]);
-            let units = self.units.resolve();
-            let index = (worker as usize - (*units).data as usize) / mem::size_of::<bw::Unit>();
-            let tag = (index as u16 + 1) | (((*worker).minor_unique_index as u16 & 0x1f) << 11);
-            let mut select = vec![0x63, 1];
-            select.extend_from_slice(&tag.to_le_bytes());
-            select.extend_from_slice(&[0, 0]);
-            (self.send_command)(select.as_ptr(), select.len());
+            self.input_probe_select(worker);
             true
+        }
+    }
+
+    /// Selects `unit`, both in the local UI (so its hotkeys work) and with a selection command.
+    #[cfg(debug_assertions)]
+    pub(crate) unsafe fn input_probe_select(&self, unit: *mut bw::Unit) {
+        unsafe {
+            self.engine_select(&[unit]);
+            let (Some(units), Some(selected)) = (self.unit_array(), Unit::from_ptr(unit)) else {
+                return;
+            };
+            let mut select = vec![commands::id::SELECT_EXTENDED, 1];
+            select.extend_from_slice(&units.to_unique_id(selected).to_le_bytes());
+            (self.send_command)(select.as_ptr(), select.len());
+        }
+    }
+
+    /// Selects `unit` as [`Self::input_probe_select`] does and orders it to the middle of the
+    /// map with a right click.
+    #[cfg(debug_assertions)]
+    pub(crate) unsafe fn group_recall_probe_send_to_map_center(&self, unit: *mut bw::Unit) {
+        unsafe {
+            self.input_probe_select(unit);
+            let game = self.game();
+            let x = (*game).map_width_tiles * 16;
+            let y = (*game).map_height_tiles * 16;
+            // Position, target unit (none) and its padding, the target's unit type (none), not
+            // queued.
+            let mut right_click = vec![commands::id::RIGHT_CLICK_EXTENDED];
+            for value in [x, y, 0, 0, 0xe4] {
+                right_click.extend_from_slice(&value.to_le_bytes());
+            }
+            right_click.push(0);
+            (self.send_command)(right_click.as_ptr(), right_click.len());
+        }
+    }
+
+    /// Two of the local player's workers, if they have that many.
+    #[cfg(debug_assertions)]
+    pub(crate) unsafe fn group_recall_probe_workers(&self) -> Option<[usize; 2]> {
+        unsafe {
+            let local_player = self.local_unique_player_id.resolve();
+            if local_player >= 8 {
+                return None;
+            }
+            let mut workers = self
+                .harness_selectable_units(local_player as u8)
+                .into_iter()
+                .filter(|&unit| matches!((*unit).unit_id, 7 | 41 | 64))
+                .map(|unit| unit as usize);
+            Some([workers.next()?, workers.next()?])
+        }
+    }
+
+    /// Sends the command that assigns the selection to the control group `group`, as the game's
+    /// UI does for Ctrl and the group's key.
+    #[cfg(debug_assertions)]
+    pub(crate) unsafe fn group_recall_probe_assign(&self, group: u8) {
+        unsafe {
+            let assign = [commands::id::HOTKEY, 0, group];
+            (self.send_command)(assign.as_ptr(), assign.len());
+        }
+    }
+
+    /// Calls the game's function that moves the view to the local player's control group `group`
+    /// and then recalls it, as its key does. Returns where that left the view, and where
+    /// centering it on each of `units` would have put it, unless analysis didn't find the
+    /// function.
+    #[cfg(debug_assertions)]
+    pub(crate) unsafe fn group_recall_probe_center(
+        &self,
+        group: u8,
+        units: [usize; 2],
+    ) -> Option<crate::group_recall_probe::ViewReading> {
+        unsafe {
+            let address = self.center_and_activate_selection_hotkey?;
+            let center_and_recall: unsafe extern "C" fn(u32) = mem::transmute(address.0);
+            center_and_recall(group as u32);
+            let half_width = self.game_screen_width_bwpx.resolve() as i32 / 2;
+            let half_height = self.game_screen_height_bwpx.resolve() as i32 / 2;
+            let centered_on = units.map(|unit| {
+                let position = (*(unit as *mut bw::Unit)).flingy.position;
+                (
+                    (position.x as i32 - half_width) & !7,
+                    (position.y as i32 - half_height) & !7,
+                )
+            });
+            let (x, y) = self.rollback_screen_position();
+            Some(crate::group_recall_probe::ViewReading {
+                view: (x as i32, y as i32),
+                centered_on,
+            })
+        }
+    }
+
+    /// The units of the local selection and of the simulation's selection for the local player.
+    #[cfg(debug_assertions)]
+    pub(crate) unsafe fn group_recall_probe_selections(&self) -> (Vec<usize>, Vec<usize>) {
+        unsafe {
+            let local = self
+                .rollback_local_selection()
+                .into_iter()
+                .flatten()
+                .map(|x| x.unit() as usize)
+                .collect();
+            let simulated = self
+                .rollback_simulated_selection()
+                .into_iter()
+                .map(|x| x.unit() as usize)
+                .collect();
+            (local, simulated)
         }
     }
 
@@ -4950,6 +5089,7 @@ impl bw::Bw for BwScr {
                 }
                 self.is_replay_seeking.store(false, Ordering::Relaxed);
             }
+            self.finish_client_sprite_pool_game();
         }
     }
 
@@ -5559,6 +5699,7 @@ impl bw::Bw for BwScr {
                             .as_ref()
                             .and_then(|x| x.first_deadline()),
                     );
+                    crate::group_recall_probe::on_window_message(msg, wparam, self);
                 }
             }
             if hotkey_presses::activates_waiting_presses(msg)
@@ -6615,12 +6756,20 @@ mod hooks {
         !0 => PlaySound(u32, f32, *mut c_void, *mut i32, *mut i32) -> u32;
         // (player, unit id, check supply, show error) -> can afford
         !0 => CheckUnitResourcesAndSupply(u32, u32, u32, u32) -> u32;
+        // (order id, player, unit) -> 1 if the player may give the unit the order
+        !0 => CheckOrderRequirements(u32, u32, *mut bw::Unit) -> u32;
+        // (tech id, player, unit) -> 1 if the player may have the unit use the tech
+        !0 => CheckTechUseRequirements(u32, u32, *mut bw::Unit) -> u32;
         !0 => ShowGameMessage(*const u8, u32);
         // Place the order confirmation marker at a map position.
         !0 => ShowCursorMarkerAt(i32, i32);
         // Replace the local selection: (unit count, units, play the selection response, send a
         // selection command).
         !0 => SelectUnits(u32, *const *mut bw::Unit, u32, u32);
+        // Recall the local player's control group: (group, of which the game reads the low byte).
+        !0 => ActivateSelectionHotkey(u32);
+        // Move the view to the local player's control group, then recall it: (group, as above).
+        !0 => CenterAndActivateSelectionHotkey(u32);
         // Open the defeat and victory dialogs.
         !0 => OpenDefeatMissionDialog();
         !0 => OpenVictoryMissionDialog();
@@ -6648,6 +6797,26 @@ mod hooks {
     // its fog sprite. The unit in ecx on 32-bit.
     thiscall_hooks!(
         !0 => UpdateUnitVisibility(*mut bw::Unit);
+    );
+
+    // What the client-only sprite pool hooks, all cdecl. The pool vectors' resizes take the new
+    // element count (a dword on the stack on 32-bit, which the caller removes); the sprite pool's
+    // init and the two pylon power field passes take nothing.
+    whack_hooks!(0, // cdecl
+        !0 => ResizeSpritePool(u32);
+        !0 => ResizeImagePool(u32);
+        !0 => SpritePoolInit();
+        !0 => ShowPylonAuras();
+        !0 => RefreshPylonAuraVisibility();
+    );
+
+    // The rest of what the client-only sprite pool hooks, each taking its one argument in ecx on
+    // 32-bit and no stack arguments. `add_pylon_aura` returns 1 when it made the power field and 0
+    // (the null sprite) when it didn't, in the whole register, which callers test as a whole.
+    thiscall_hooks!(
+        !0 => DuplicateSprite(*const scr::Sprite) -> *mut scr::Sprite;
+        !0 => DestroySprite(*mut scr::Sprite);
+        !0 => AddPylonAura(*mut bw::Unit) -> u32;
     );
 
     system_hooks!(
@@ -6848,6 +7017,8 @@ unsafe fn step_game_logic_hook(
             }
             #[cfg(debug_assertions)]
             crate::rollback::desync_evidence::write_requested_unit_table(bw, frame);
+            #[cfg(debug_assertions)]
+            crate::rollback::desync_evidence::write_requested_bullet_tables(bw, frame);
         }
     }
     #[cfg(debug_assertions)]
@@ -6862,6 +7033,7 @@ unsafe fn step_game_logic_hook(
             crate::hotkey_order_probe::on_step((*game).frame_count, || {
                 bw.input_probe_select_worker()
             });
+            crate::group_recall_probe::on_step((*game).frame_count, bw);
         }
     }
     let has_obs_vision_ui = game_thread::is_replay()

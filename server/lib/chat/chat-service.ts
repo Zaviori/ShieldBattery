@@ -27,11 +27,14 @@ import {
   GetChannelHistoryServerResponse,
   GetChannelInfoResponse,
   GetChannelInviteLinkResponse,
+  GetChannelMembershipResponse,
+  GetChannelUsersResponse,
   GetOwnChannelInviteLinkResponse,
   INITIAL_CHANNEL_ID,
   InitialChannelData,
   JoinChannelResponse,
   JoinedChannelInfo,
+  LARGE_CHANNEL_USER_COUNT,
   ListChannelBansResponse,
   ListChannelInviteLinksResponse,
   ListUserChannelEntriesResponse,
@@ -54,6 +57,7 @@ import { AvailabilityInfo, isDefaultAvailabilityInfo } from '../../../common/use
 import { RestrictionKind } from '../../../common/users/restrictions'
 import { SbUser } from '../../../common/users/sb-user'
 import { SbUserId } from '../../../common/users/sb-user-id'
+import { StaffActionKind } from '../../../common/users/staff-actions'
 import { DbClient } from '../db'
 import { FOREIGN_KEY_VIOLATION, UNIQUE_VIOLATION } from '../db/pg-error-codes'
 import transact from '../db/transaction'
@@ -67,6 +71,7 @@ import filterChatMessage from '../messaging/filter-chat-message'
 import { outcomeField } from '../messaging/outcome-field'
 import { processMessageContents } from '../messaging/process-chat-message'
 import { rollOutcome } from '../messaging/roll-outcome'
+import { recordStaffAction } from '../moderation/staff-action-models'
 import NotificationService from '../notifications/notification-service'
 import { AvailabilityService } from '../users/availability-service'
 import { MIN_IDENTIFIER_MATCHES } from '../users/client-ids'
@@ -80,6 +85,7 @@ import {
   addUserToChannel,
   banAllIdentifiersFromChannel,
   banUserFromChannel,
+  ChannelMessageAuthor,
   ChatMessage,
   countBannedIdentifiersForChannel,
   createChannel,
@@ -91,6 +97,7 @@ import {
   getChannelBans,
   getChannelInfo,
   getChannelInfos,
+  getChannelMemberIds,
   getChannelMessageAuthor,
   getChannelMessageSentTime,
   getChannelsForUser,
@@ -1189,15 +1196,37 @@ export default class ChatService {
     return response
   }
 
-  /** Renames a channel. Only server moderators can rename channels. */
-  async renameChannel(channelId: SbChannelId, name: string): Promise<EditChannelResponse> {
-    if (!(await getChannelInfo(channelId))) {
-      throw new ChatServiceError(ChatServiceErrorCode.ChannelNotFound, 'Channel not found')
-    }
-
+  /**
+   * Renames a channel. Only server moderators can rename channels: `actorId` is the one doing it,
+   * and the rename is recorded as a staff action if it changed the name.
+   */
+  async renameChannel(
+    channelId: SbChannelId,
+    name: string,
+    actorId: SbUserId,
+  ): Promise<EditChannelResponse> {
     let channel: FullChannelInfo
     try {
-      channel = await updateChannel(channelId, { name })
+      channel = await transact(async client => {
+        const previous = await getChannelInfo(channelId, client, { forUpdate: true })
+        if (!previous) {
+          throw new ChatServiceError(ChatServiceErrorCode.ChannelNotFound, 'Channel not found')
+        }
+
+        const renamed = await updateChannel(channelId, { name }, client)
+        if (renamed.name !== previous.name) {
+          await recordStaffAction(
+            {
+              kind: StaffActionKind.ChannelRename,
+              actorId,
+              channelId,
+              details: { previousName: previous.name, newName: renamed.name },
+            },
+            client,
+          )
+        }
+        return renamed
+      })
     } catch (err: any) {
       if (err.code === UNIQUE_VIOLATION) {
         throw channelNameTakenError()
@@ -1211,9 +1240,10 @@ export default class ChatService {
   /**
    * Closes a channel: every member is removed from it and nobody can join it until it's reopened.
    * The channel keeps its name, history and bans, and loses its owner, so the owner isn't left
-   * owning a channel they're no longer in. Only server moderators can close channels.
+   * owning a channel they're no longer in. Only server moderators can close channels: `actorId` is
+   * the one doing it, and closing an open channel is recorded as a staff action.
    */
-  async closeChannel(channelId: SbChannelId): Promise<EditChannelResponse> {
+  async closeChannel(channelId: SbChannelId, actorId: SbUserId): Promise<EditChannelResponse> {
     ensureRemovableChannel(channelId)
 
     const { channel, removedUserIds } = await transact(async client => {
@@ -1229,6 +1259,15 @@ export default class ChatService {
 
       const removedUserIds = await removeAllUsersFromChannel(channelId, client)
       const closedChannel = await updateChannel(channelId, { closed: true, ownerId: null }, client)
+      await recordStaffAction(
+        {
+          kind: StaffActionKind.ChannelClose,
+          actorId,
+          channelId,
+          details: { channelName: channel.name, previousOwnerId: channel.ownerId },
+        },
+        client,
+      )
       return { channel: closedChannel, removedUserIds }
     })
 
@@ -1236,8 +1275,11 @@ export default class ChatService {
     return this.publishChannelEdit(channel)
   }
 
-  /** Lets people join a closed channel again. Only server moderators can reopen channels. */
-  async reopenChannel(channelId: SbChannelId): Promise<EditChannelResponse> {
+  /**
+   * Lets people join a closed channel again. Only server moderators can reopen channels: `actorId`
+   * is the one doing it, and reopening a closed channel is recorded as a staff action.
+   */
+  async reopenChannel(channelId: SbChannelId, actorId: SbUserId): Promise<EditChannelResponse> {
     const channel = await transact(async client => {
       // A link that was being created while the channel was closed would otherwise start working.
       await deleteInviteLinksForChannel(channelId, client)
@@ -1246,7 +1288,21 @@ export default class ChatService {
         throw new ChatServiceError(ChatServiceErrorCode.ChannelNotFound, 'Channel not found')
       }
 
-      return channel.closed ? await updateChannel(channelId, { closed: false }, client) : channel
+      if (!channel.closed) {
+        return channel
+      }
+
+      const reopenedChannel = await updateChannel(channelId, { closed: false }, client)
+      await recordStaffAction(
+        {
+          kind: StaffActionKind.ChannelReopen,
+          actorId,
+          channelId,
+          details: { channelName: channel.name },
+        },
+        client,
+      )
+      return reopenedChannel
     })
 
     return this.publishChannelEdit(channel)
@@ -1254,9 +1310,10 @@ export default class ChatService {
 
   /**
    * Deletes a channel outright, along with its messages and bans, removing every member from it.
-   * Official channels can be deleted too. Only server moderators can delete channels.
+   * Official channels can be deleted too. Only server moderators can delete channels: `actorId` is
+   * the one doing it, and the deletion is recorded as a staff action.
    */
-  async deleteChannel(channelId: SbChannelId): Promise<void> {
+  async deleteChannel(channelId: SbChannelId, actorId: SbUserId): Promise<void> {
     ensureRemovableChannel(channelId)
 
     const { channel, removedUserIds } = await transact(async client => {
@@ -1269,6 +1326,15 @@ export default class ChatService {
 
       const removedUserIds = await removeAllUsersFromChannel(channelId, client)
       await deleteChannel(channelId, client)
+      await recordStaffAction(
+        {
+          kind: StaffActionKind.ChannelDelete,
+          actorId,
+          channelId,
+          details: { channelName: channel.name },
+        },
+        client,
+      )
       return { channel, removedUserIds }
     })
 
@@ -1316,6 +1382,37 @@ export default class ChatService {
       )
     }
 
+    await this.removeLeavingUser(channelId, userSockets.userId, userSockets)
+  }
+
+  /**
+   * Removes a user from every channel they're a member of, the same way leaving each of them would
+   * (passing on ownership, deleting their invite links, and telling the channel), whether or not
+   * the user is online. Returns how many channels the user was removed from.
+   */
+  async removeUserFromAllChannels(userId: SbUserId): Promise<number> {
+    const memberships = await getChannelsForUser(userId)
+    const userSockets = this.userSocketsManager.getById(userId)
+
+    let removedCount = 0
+    for (const { channelId } of memberships) {
+      if (await this.removeLeavingUser(channelId, userId, userSockets)) {
+        removedCount++
+      }
+    }
+    return removedCount
+  }
+
+  /**
+   * Removes a user who is leaving a channel, announcing the leave to the channel if this call is
+   * what removed them, and unsubscribes their sockets (if they're online) from it. Returns whether
+   * this call removed the user.
+   */
+  private async removeLeavingUser(
+    channelId: SbChannelId,
+    userId: SbUserId,
+    userSockets: UserSocketsGroup | undefined,
+  ): Promise<boolean> {
     const { userWasRemoved, newOwnerId } = await this.removeUserFromChannel(channelId, userId)
 
     if (userWasRemoved) {
@@ -1323,12 +1420,16 @@ export default class ChatService {
       // concurrent duplicate leave requests don't each broadcast a "user has left" event.
       this.publisher.publish(getChannelPath(channelId), {
         action: 'leave2',
-        userId: userSockets.userId,
+        userId,
         newOwnerId,
         time: Date.now(),
       })
     }
-    this.unsubscribeUserFromChannel(userSockets, channelId)
+    if (userSockets) {
+      this.unsubscribeUserFromChannel(userSockets, channelId)
+    }
+
+    return userWasRemoved
   }
 
   async moderateUser(
@@ -1406,12 +1507,41 @@ export default class ChatService {
           client,
         )
         await banAllIdentifiersFromChannel({ channelId, targetId }, client)
+        await recordStaffAction(
+          {
+            kind: StaffActionKind.ChannelBan,
+            actorId: userId,
+            targetUserId: targetId,
+            channelId,
+            reason: moderationReason || undefined,
+            details: { channelName: channelInfo.name },
+          },
+          client,
+        )
       })
     }
 
     // NOTE(2Pac): New owner can technically be selected if a server moderator removes the current
     // owner.
-    const { userWasRemoved, newOwnerId } = await this.removeUserFromChannel(channelId, targetId)
+    const { userWasRemoved, newOwnerId } = await this.removeUserFromChannel(
+      channelId,
+      targetId,
+      // A ban is recorded with the ban itself, while a kick leaves no record but this one
+      moderationAction === ChannelModerationAction.Kick
+        ? client =>
+            recordStaffAction(
+              {
+                kind: StaffActionKind.ChannelKick,
+                actorId: userId,
+                targetUserId: targetId,
+                channelId,
+                reason: moderationReason || undefined,
+                details: { channelName: channelInfo.name },
+              },
+              client,
+            )
+        : undefined,
+    )
 
     if (userWasRemoved) {
       // Only the request whose DB delete actually removed the membership publishes the event, so
@@ -1493,7 +1623,22 @@ export default class ChatService {
       )
     }
 
-    const transferred = await transferChannelOwnership(channelId, targetId)
+    const transferred = await transact(async client => {
+      const transferred = await transferChannelOwnership(channelId, targetId, client)
+      if (transferred) {
+        await recordStaffAction(
+          {
+            kind: StaffActionKind.ChannelOwnershipTransfer,
+            actorId: userId,
+            targetUserId: targetId,
+            channelId,
+            details: { channelName: channelInfo.name, previousOwnerId: channelInfo.ownerId },
+          },
+          client,
+        )
+      }
+      return transferred
+    })
     if (!transferred) {
       // The target left (or was removed from) the channel after the membership check above.
       throw new ChatServiceError(
@@ -1642,6 +1787,9 @@ export default class ChatService {
    * else requires being the channel's owner or holding any moderation permission in it (`kick`,
    * `ban` or `editPermissions`), and a moderator who isn't the owner can't delete messages sent by
    * the owner or by another moderator, the same as they can't kick or ban them.
+   *
+   * Deleting a message is recorded as a staff action with a copy of the message, unless the user
+   * deleted a text message of their own.
    */
   async deleteMessage({
     channelId,
@@ -1654,8 +1802,11 @@ export default class ChatService {
     userId: SbUserId
     isServerModerator: boolean
   }): Promise<void> {
+    let channelInfo: FullChannelInfo | undefined
     if (!isServerModerator) {
-      const [channelInfo, userChannelEntry, author] = await Promise.all([
+      let userChannelEntry: UserChannelEntry | null
+      let author: ChannelMessageAuthor | undefined
+      ;[channelInfo, userChannelEntry, author] = await Promise.all([
         getChannelInfo(channelId),
         getUserChannelEntryForUser(userId, channelId),
         getChannelMessageAuthor(channelId, messageId),
@@ -1707,7 +1858,38 @@ export default class ChatService {
       }
     }
 
-    await deleteChannelMessage(messageId, channelId)
+    await transact(async client => {
+      const deleted = await deleteChannelMessage(messageId, channelId, client)
+      if (
+        !deleted ||
+        (deleted.userId === userId && deleted.data.type === ServerChatMessageType.TextMessage)
+      ) {
+        return
+      }
+
+      // The message was in the channel until just now, and deleting a channel deletes its messages,
+      // so the channel is still there.
+      const channel = channelInfo ?? (await getChannelInfo(channelId, client))
+      if (!channel) {
+        throw new Error(`channel ${channelId} of a deleted message not found`)
+      }
+
+      await recordStaffAction(
+        {
+          kind: StaffActionKind.ChatMessageDelete,
+          actorId: userId,
+          targetUserId: deleted.userId,
+          channelId,
+          messageId,
+          details: {
+            channelName: channel.name,
+            sentAt: Number(deleted.sent),
+            message: { ...deleted.data },
+          },
+        },
+        client,
+      )
+    })
 
     this.publisher.publish(getChannelPath(channelId), {
       action: 'messageDeleted',
@@ -1946,24 +2128,61 @@ export default class ChatService {
     }
   }
 
+  /**
+   * Returns the users of a channel the requesting user is in. A large channel's list holds only the
+   * members who are online, which `onlineOnly` reports.
+   */
   async getChannelUsers({
     channelId,
     userId,
-    isAdmin,
   }: {
     channelId: SbChannelId
     userId: SbUserId
-    isAdmin?: boolean
-  }): Promise<SbUser[]> {
-    const isUserInChannel = Boolean(await getUserChannelEntryForUser(userId, channelId))
-    if (!isAdmin && !isUserInChannel) {
+  }): Promise<GetChannelUsersResponse> {
+    if (!(await getUserChannelEntryForUser(userId, channelId))) {
       throw new ChatServiceError(
         ChatServiceErrorCode.NotInChannel,
         'Must be in a channel to retrieve user list',
       )
     }
 
-    return getUsersForChannel(channelId)
+    const channelInfo = await getChannelInfo(channelId)
+    if (!channelInfo) {
+      throw new ChatServiceError(ChatServiceErrorCode.ChannelNotFound, 'Channel not found')
+    }
+
+    if (channelInfo.userCount > LARGE_CHANNEL_USER_COUNT) {
+      const activeUserIds = this.state.channels.get(channelId)?.toArray() ?? []
+      return {
+        users: activeUserIds.length ? await findUsersById(activeUserIds) : [],
+        onlineOnly: true,
+      }
+    }
+
+    return { users: await getUsersForChannel(channelId), onlineOnly: false }
+  }
+
+  /**
+   * Returns which of the given users are members of a channel the requesting user is in, online or
+   * not.
+   */
+  async getChannelMembership({
+    channelId,
+    userId,
+    userIds,
+  }: {
+    channelId: SbChannelId
+    userId: SbUserId
+    userIds: ReadonlyArray<SbUserId>
+  }): Promise<GetChannelMembershipResponse> {
+    if (!(await getUserChannelEntryForUser(userId, channelId))) {
+      throw new ChatServiceError(
+        ChatServiceErrorCode.NotInChannel,
+        'Must be in a channel to check its membership',
+      )
+    }
+
+    return { memberIds: await getChannelMemberIds(channelId, userIds) }
   }
 
   async getChatUserProfile(channelId: SbChannelId, userId: SbUserId, targetId: SbUserId) {
@@ -2230,12 +2449,27 @@ export default class ChatService {
     }
 
     await transact(async client => {
-      const wasBanned = await unbanUserFromChannel({ channelId, targetId }, client)
-      if (!wasBanned) {
+      const removedBan = await unbanUserFromChannel({ channelId, targetId }, client)
+      if (!removedBan) {
         throw new ChatServiceError(ChatServiceErrorCode.TargetNotBanned, 'User is not banned')
       }
 
       await removeBannedIdentifiersFromChannel({ channelId, targetId }, client)
+      await recordStaffAction(
+        {
+          kind: StaffActionKind.ChannelUnban,
+          actorId: userId,
+          targetUserId: targetId,
+          channelId,
+          details: {
+            channelName: channelInfo.name,
+            bannedBy: removedBan.bannedBy,
+            banReason: removedBan.reason || undefined,
+            banTime: Number(removedBan.banTime),
+          },
+        },
+        client,
+      )
     })
 
     await this.notificationService.addNotification({
@@ -2444,11 +2678,24 @@ export default class ChatService {
     user.unsubscribe(getChannelUserPath(channelId, user.userId))
   }
 
+  /**
+   * Removes a user from a channel. `recordRemoval`, if given, is called in the same transaction as
+   * the removal when the user was actually removed, so what it writes is committed with it.
+   */
   private async removeUserFromChannel(
     channelId: SbChannelId,
     userId: SbUserId,
+    recordRemoval?: (client: DbClient) => Promise<void>,
   ): Promise<LeaveChannelResult> {
-    const result = await removeUserFromChannel(userId, channelId)
+    const result = recordRemoval
+      ? await transact(async client => {
+          const result = await removeUserFromChannel(userId, channelId, client)
+          if (result.userWasRemoved) {
+            await recordRemoval(client)
+          }
+          return result
+        })
+      : await removeUserFromChannel(userId, channelId)
     // The invite links a member created stop working once they're out of the channel, whether they
     // left or were kicked or banned. A link being created concurrently holds the membership row
     // until it's stored, so it's already stored by the time this runs.
@@ -2474,7 +2721,15 @@ export default class ChatService {
     // while that fetch is in flight isn't missed.
     userSockets.subscribe(getChatSelfPath(userSockets.userId))
 
-    const userChannels = await getChannelsForUser(userSockets.userId)
+    const [userChannels, user] = await Promise.all([
+      getChannelsForUser(userSockets.userId),
+      // Only the announcement to the user's channels needs this, so failing to load it doesn't keep
+      // the user from being subscribed to them.
+      findUserById(userSockets.userId).catch((err: unknown) => {
+        logger.error({ err, userId: userSockets.userId }, 'error loading the connecting user')
+        return undefined
+      }),
+    ])
     if (!userSockets.sockets.size) {
       // The user disconnected while we were waiting for their channel list
       return
@@ -2487,12 +2742,21 @@ export default class ChatService {
     this.state = this.state
       .mergeDeepIn(['channels'], inChannels)
       .setIn(['users', userSockets.userId], channelIdsSet)
+    if (!user) {
+      logger.error(
+        { userId: userSockets.userId },
+        "couldn't find the connecting user to announce them to their channels",
+      )
+    }
     for (const userChannel of userChannels) {
-      this.publisher.publish(getChannelPath(userChannel.channelId), {
-        action: 'userActive2',
-        userId: userSockets.userId,
-        availability: this.getNonDefaultAvailability(userSockets.userId),
-      })
+      if (user) {
+        this.publisher.publish(getChannelPath(userChannel.channelId), {
+          action: 'userActive2',
+          userId: userSockets.userId,
+          user,
+          availability: this.getNonDefaultAvailability(userSockets.userId),
+        })
+      }
       this.subscribeUserToChannel(userSockets, userChannel.channelId)
     }
   }

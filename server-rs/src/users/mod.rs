@@ -43,7 +43,10 @@ use crate::state::AppState;
 use crate::telemetry::spawn_with_tracing;
 use crate::twitch::{LiveStream, LiveStreamLoader, TwitchChannel, TwitchChannelLoader};
 use crate::users::auth::{get_stored_credentials, hash_password, validate_credentials};
-use crate::users::permissions::{PermissionsLoader, RequiredPermission, SbPermissions};
+use crate::users::permissions::{
+    PermissionsLoader, RequiredPermission, STAFF_ACTION_KIND_PERMISSION_EDIT, SbPermissions,
+    permission_edit_details,
+};
 
 mod auth;
 pub mod names;
@@ -897,7 +900,55 @@ impl UsersMutation {
         user_id: SbUserId,
         permissions: SbPermissions,
     ) -> Result<SbUser> {
-        sqlx::query!(
+        let Some(actor) = ctx.data::<Option<CurrentUser>>()? else {
+            return Err(graphql_error("UNAUTHORIZED", "Unauthorized"));
+        };
+
+        let db = ctx.data::<PgPool>()?;
+        // The update and its staff action row must land together, so a permission change is never
+        // committed without its record.
+        let mut tx = db.begin().await.wrap_err("Failed to begin transaction")?;
+
+        let previous = sqlx::query!(
+            r#"
+                SELECT edit_permissions, debug, ban_users, manage_leagues, manage_maps,
+                    manage_map_pools, manage_matchmaking, manage_matchmaking_seasons,
+                    manage_matchmaking_times, mass_delete_maps, moderate_chat_channels,
+                    manage_news, manage_bug_reports, manage_game_reports,
+                    manage_restricted_names, manage_signup_codes, manage_live_streams,
+                    use_development_client
+                FROM permissions
+                WHERE user_id = $1
+                FOR UPDATE
+            "#,
+            user_id as _,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .wrap_err("Failed to load current permissions")?
+        .map(|r| SbPermissions {
+            id: user_id,
+            edit_permissions: r.edit_permissions,
+            debug: r.debug,
+            use_development_client: r.use_development_client,
+            ban_users: r.ban_users,
+            manage_leagues: r.manage_leagues,
+            manage_maps: r.manage_maps,
+            manage_map_pools: r.manage_map_pools,
+            manage_matchmaking: r.manage_matchmaking,
+            manage_matchmaking_seasons: r.manage_matchmaking_seasons,
+            manage_matchmaking_times: r.manage_matchmaking_times,
+            mass_delete_maps: r.mass_delete_maps,
+            moderate_chat_channels: r.moderate_chat_channels,
+            manage_news: r.manage_news,
+            manage_bug_reports: r.manage_bug_reports,
+            manage_game_reports: r.manage_game_reports,
+            manage_restricted_names: r.manage_restricted_names,
+            manage_signup_codes: r.manage_signup_codes,
+            manage_live_streams: r.manage_live_streams,
+        });
+
+        let updated = sqlx::query!(
             r#"
                 UPDATE permissions
                 SET
@@ -941,8 +992,29 @@ impl UsersMutation {
             permissions.manage_live_streams,
             permissions.use_development_client,
         )
-        .execute(ctx.data::<PgPool>()?)
+        .execute(&mut *tx)
         .await?;
+
+        if updated.rows_affected() > 0
+            && let Some(previous) = previous
+            && let Some(details) = permission_edit_details(&previous, &permissions)
+        {
+            sqlx::query!(
+                r#"
+                    INSERT INTO staff_actions (kind, actor_id, target_user_id, details)
+                    VALUES ($1, $2, $3, $4)
+                "#,
+                STAFF_ACTION_KIND_PERMISSION_EDIT,
+                actor.id as _,
+                user_id as _,
+                details,
+            )
+            .execute(&mut *tx)
+            .await
+            .wrap_err("Failed to record staff action")?;
+        }
+
+        tx.commit().await.wrap_err("Failed to commit transaction")?;
 
         let user = ctx
             .data::<CurrentUserRepo>()?
@@ -1216,7 +1288,13 @@ impl UsersMutation {
 
 #[derive(Clone, Default, Eq, PartialEq, InputObject)]
 pub struct UpdateCurrentUserChanges {
-    #[graphql(validator(min_length = 3, max_length = 100, regex = r"^[^@]+@[^@]+$"))]
+    // The email pattern must be kept in step with `EMAIL_PATTERN` in common/constants.ts (and the
+    // copy asserted in `email_pattern_tests`).
+    #[graphql(validator(
+        min_length = 3,
+        max_length = 100,
+        regex = r"^[^@\s\p{Cc}\p{Cf}]+@[^@\s\p{Cc}\p{Cf}.]+(?:\.[^@\s\p{Cc}\p{Cf}.]+)+$"
+    ))]
     pub email: Option<String>,
     #[graphql(secret, validator(min_length = 6))]
     pub new_password: Option<String>,
@@ -1786,5 +1864,51 @@ mod tests {
         "#;
 
         assert!(serde_json::from_str::<SelfUser>(json).is_err());
+    }
+}
+
+#[cfg(test)]
+mod email_pattern_tests {
+    use regex::Regex;
+
+    // The validator attribute on `UpdateCurrentUserChanges.email` only accepts a string literal, so
+    // this copy is checked against the source text to keep the two identical.
+    const EMAIL_PATTERN: &str =
+        r"^[^@\s\p{Cc}\p{Cf}]+@[^@\s\p{Cc}\p{Cf}.]+(?:\.[^@\s\p{Cc}\p{Cf}.]+)+$";
+
+    #[test]
+    fn pattern_matches_the_validator_attribute() {
+        let attribute = format!("regex = r\"{EMAIL_PATTERN}\"");
+        assert!(include_str!("mod.rs").contains(&attribute));
+    }
+
+    #[test]
+    fn pattern_accepts_and_rejects_addresses() {
+        let re = Regex::new(EMAIL_PATTERN).expect("pattern must compile");
+        for ok in [
+            "foo@example.org",
+            "a.b+c@mail.example.org",
+            "jos\u{e9}@exampl\u{e9}.org",
+        ] {
+            assert!(re.is_match(ok), "{ok:?} should be accepted");
+        }
+        for bad in [
+            "foo @example.org",
+            " foo@example.org",
+            "foo@example.org ",
+            "foo\t@example.org",
+            "foo\n@example.org",
+            "fo\u{200b}o@example.org",
+            "\u{feff}foo@example.org",
+            "foo@@example.org",
+            "foo@bar@example.org",
+            "foo@gmail",
+            "foo@example..org",
+            "foo@.org",
+            "foo@example.org.",
+            "@example.org",
+        ] {
+            assert!(!re.is_match(bad), "{bad:?} should be rejected");
+        }
     }
 }

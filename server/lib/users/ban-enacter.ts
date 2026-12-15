@@ -1,17 +1,15 @@
 import httpErrors from 'http-errors'
 import { injectable } from 'tsyringe'
+import { BanReasonKind } from '../../../common/users/ban-reasons'
 import { SbUserId } from '../../../common/users/sb-user-id'
 import { BanSource } from '../../../common/users/user-network'
 import { DbClient } from '../db'
 import { sql } from '../db/sql'
 import transact from '../db/transaction'
-import { getGameRecord, lockGameAndCheckReconciled } from '../games/game-models'
+import { getGameRecord, lockGameAndCheckReconciled, lockGameExists } from '../games/game-models'
 import { recordReplayViolation } from '../models/game-replay-violations'
 import { getUserGameRecord } from '../models/games-users'
-import { Redis } from '../redis/redis'
-import { DeletedSessionRegistry } from '../session/deleted-sessions'
-import { sessionKey, userSessionsKey } from '../session/jwt-session-middleware'
-import { UserSocketsManager } from '../websockets/socket-groups'
+import { SessionTerminator } from '../session/session-terminator'
 import {
   banUsers,
   getActiveUserBan,
@@ -26,7 +24,9 @@ import {
   recordBanRequestBans,
 } from './ban-request-models'
 import { MIN_IDENTIFIER_MATCHES } from './client-ids'
+import { banVerifiedEmails, liftEmailBans } from './email-bans'
 import { IDENTIFIER_MODERATION_LOCK } from './identifier-locks'
+import { resolvePunishmentOrigin } from './punishment-origin'
 import {
   banAllIdentifiers,
   countBannedUserIdentifiers,
@@ -49,33 +49,42 @@ async function lockIdentifierModeration(client: DbClient): Promise<void> {
 
 @injectable()
 export class BanEnacter {
-  constructor(
-    private redis: Redis,
-    private userSocketsManager: UserSocketsManager,
-    private deletedSessions: DeletedSessionRegistry,
-  ) {}
+  constructor(private sessionTerminator: SessionTerminator) {}
 
   /**
    * Carries out banning a user, doing all the necessary session manipulation + marking to prevent
-   * ban evasion.
+   * ban evasion. The machine identifiers and verified email addresses of every banned account are
+   * banned for the same period.
    */
   async enactBan({
     targetId,
     bannedBy,
     endTime,
     reason,
+    reasonKind,
+    adminNotes,
     source,
     gameId,
+    gameReportId,
   }: {
     targetId: SbUserId
     bannedBy?: SbUserId
     endTime: Date
+    /** The text shown to the banned player as the reason, if any. */
     reason?: string
+    /** The preset the ban is given for. Absent for a free-text reason (or none). */
+    reasonKind?: BanReasonKind
+    /** Admin-only notes about the ban (never shown to the user). */
+    adminNotes?: string
     source: BanSource
-    gameId?: string
+    /** Unverified; dropped unless it names an existing game. */
+    gameId?: unknown
+    /** Unverified; dropped unless it names a report involving the target. */
+    gameReportId?: unknown
   }): Promise<UserBanRow> {
     const { users, banEntries } = await transact(async client => {
       await lockIdentifierModeration(client)
+      const origin = await resolvePunishmentOrigin({ targetId, gameId, gameReportId }, client)
       // NOTE(tec27): This does have a potential race condition, where if a user logged in on an
       // account that wasn't previously connected between the time we retrieve this and the time
       // we enact the ban (below), we wouldn't ban them. I don't think this is very likely to
@@ -91,17 +100,24 @@ export class BanEnacter {
           bannedBy,
           endTime,
           reason,
+          reasonKind,
+          adminNotes,
           source,
-          gameId,
+          gameId: origin.gameId,
+          gameReportId: origin.gameReportId,
         },
         client,
       )
       await banAllIdentifiers({ users, bannedUntil: endTime }, client)
+      await banVerifiedEmails({ users, bannedUntil: endTime }, client)
 
       return { users, banEntries }
     })
 
-    await this.clearSessions(users)
+    // Ending their sessions forces the banned users to log in again, so a ban doesn't need to be
+    // checked on every operation. This happens after the ban is committed: if it fails partway, the
+    // checks on login and matchmaking still catch the user.
+    await this.sessionTerminator.terminateAllSessions(users)
 
     for (const banEntry of banEntries) {
       if (banEntry.userId === targetId) {
@@ -142,10 +158,9 @@ export class BanEnacter {
       await lockIdentifierModeration(client)
       const activeBan = await getActiveUserBan(userId, client)
       if (!activeBan) return false
-      await banAllIdentifiers(
-        { users: [userId], timeBanned: activeBan.startTime, bannedUntil: activeBan.endTime },
-        client,
-      )
+      const banTimes = { timeBanned: activeBan.startTime, bannedUntil: activeBan.endTime }
+      await banAllIdentifiers({ users: [userId], ...banTimes }, client)
+      await banVerifiedEmails({ users: [userId], ...banTimes }, client)
       return true
     })
   }
@@ -195,6 +210,11 @@ export class BanEnacter {
         }
       }
 
+      // The game row can be deleted while a ban naming it is pending. The stored reference is
+      // informational, so the ban goes ahead without it rather than failing on the foreign key.
+      const storedGameId =
+        banGameId && (await lockGameExists(banGameId, client)) ? banGameId : undefined
+
       const connected = await findConnectedUsers(request.targetId, MIN_IDENTIFIER_MATCHES, client)
       const users = [...new Set(connected.concat(request.targetId))]
       const bans = await banUsers(
@@ -203,14 +223,18 @@ export class BanEnacter {
           target: request.targetId,
           endTime: request.endTime,
           reason: request.reason,
+          // Like `source`, the preset follows from the kind of request: identifier checks only ban
+          // for evasion, and other requests carry their own free-text reason.
+          reasonKind: checkIdentifiers ? BanReasonKind.BanEvasion : BanReasonKind.Other,
           source: checkIdentifiers ? BanSource.BanEvasion : BanSource.Automated,
-          gameId: banGameId,
+          gameId: storedGameId,
         },
         client,
       )
       const targetBan = bans.find(ban => ban.userId === request.targetId)
       if (!targetBan) throw new Error('Missing target ban')
       await banAllIdentifiers({ users, bannedUntil: request.endTime }, client)
+      await banVerifiedEmails({ users, bannedUntil: request.endTime }, client)
       await recordBanRequestBans(
         request.requestId,
         targetBan.id,
@@ -229,7 +253,11 @@ export class BanEnacter {
       if (!receipt.banId || !receipt.banIds) throw new Error('Missing ban receipt')
       if (!receipt.completedAt) {
         const users = await lockActiveBanUsers(receipt.banIds, client)
-        if (users.length) await this.clearSessions(users, AbortSignal.timeout(4000))
+        if (users.length) {
+          await this.sessionTerminator.terminateAllSessions(users, {
+            signal: AbortSignal.timeout(4000),
+          })
+        }
         await completeBanRequest(request.requestId, client)
       }
       return receipt.banId
@@ -237,49 +265,11 @@ export class BanEnacter {
     return { status: 'banned', banId }
   }
 
-  private async clearSessions(users: SbUserId[], signal?: AbortSignal): Promise<void> {
-    // Delete all the active sessions and close any sockets they have open, so that they're forced
-    // to log in again and we don't need to ban check on every operation. This happens after the
-    // ban is committed: if it fails partway, the checks on login and matchmaking still catch the
-    // user.
-    // Commands issued in the same tick are written to Redis as a single pipeline
-    const client = signal
-      ? this.redis.client.withCommandOptions({ abortSignal: signal })
-      : this.redis.client
-    const sessionIdLists = await Promise.all(
-      users.map(userId => client.sMembers(userSessionsKey(userId))),
-    )
-    signal?.throwIfAborted()
-
-    const keys: string[] = []
-    users.forEach((userId, i) => {
-      for (const sessionId of sessionIdLists[i]) {
-        const key = sessionKey(userId, sessionId)
-        this.deletedSessions.register(key)
-        keys.push(key)
-      }
-      keys.push(userSessionsKey(userId))
-    })
-    if (signal) {
-      // A single command preserves cancellation; Redis pipeline commands don't inherit its signal.
-      await client.del(keys)
-      signal.throwIfAborted()
-    } else {
-      const cleanupPipeline = client.multi()
-      for (const key of keys) cleanupPipeline.del(key)
-      await cleanupPipeline.execAsPipeline()
-    }
-
-    for (const userId of users) {
-      this.userSocketsManager.getById(userId)?.closeAll()
-    }
-  }
-
   /**
    * Lifts a user's ban. Mirrors `enactBan`: the accounts connected to the target by shared
    * identifiers are unbanned alongside it (their bans were applied as a group), and every
    * identifier ban covering any of those accounts' identifiers is expired so nobody in the group is
-   * flagged for ban evasion on their next login.
+   * flagged for ban evasion on their next login. Bans on the addresses they verified are expired too.
    */
   async enactUnban({
     targetId,
@@ -304,6 +294,7 @@ export class BanEnacter {
 
       const liftedBans = await liftUserBans({ users, unbannedBy, reason, now }, client)
       const liftedIdentifierBans = await liftIdentifierBans({ users, now }, client)
+      await liftEmailBans({ users, now }, client)
 
       return { liftedBans, liftedIdentifierBans }
     })

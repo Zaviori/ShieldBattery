@@ -36,7 +36,7 @@ import { APP_ROOT } from './app-paths'
 import { checkShieldBatteryFiles } from './check-shieldbattery-files'
 import { getClientShellTemplate, renderClientShell } from './client-shell'
 import currentSession from './current-session'
-import { findNewestDesyncUnitTable } from './desync-unit-tables'
+import { findNewestDesyncTables } from './desync-evidence-tables'
 import { logCrashDumps, logMachineInfo, startLocalCrashReporter } from './diagnostics'
 import { DiscordPresence, isDiscordRunning } from './discord-presence'
 import { logElevationStatus } from './elevation'
@@ -1135,15 +1135,14 @@ function setupIpc(localSettings: LocalSettingsManager, scrSettings: ScrSettingsM
     }
 
     try {
-      const unitTable = await findNewestDesyncUnitTable(logsDir)
-      if (unitTable) {
-        const name = path.basename(unitTable)
+      for (const table of await findNewestDesyncTables(logsDir)) {
+        const name = path.basename(table)
         const filePath = path.join(tempDir, name)
-        await copyFile(unitTable, filePath)
+        await copyFile(table, filePath)
         collectedFiles.push({ name, filePath })
       }
     } catch (err) {
-      logger.warning('Error copying desync unit table: ' + getErrorStack(err))
+      logger.warning('Error copying desync evidence tables: ' + getErrorStack(err))
     }
 
     if (options?.replayPath) {
@@ -1233,6 +1232,9 @@ function setupIpc(localSettings: LocalSettingsManager, scrSettings: ScrSettingsM
   ipcMain.handle('replayParseChat', (event, replayPath) => parseReplayChat(replayPath))
 
   ipcMain.handle('shieldbatteryCheckFiles', () => checkShieldBatteryFiles())
+  ipcMain.handle('shieldbatteryCheckGameConnection', () =>
+    Promise.resolve(activeGameManager.isGameServerAvailable()),
+  )
 
   const gameServerRegionList = container.resolve(GameServerRegionList)
   const regionLatencyManager = container.resolve(RegionLatencyManager)
@@ -1330,7 +1332,6 @@ function setupCspProtocol(curSession: Session) {
         )
         const result = renderClientShell(template, {
           cspNonce: nonce,
-          analyticsId: process.env.SB_ANALYTICS_ID ?? SB_ANALYTICS_ID,
           reactDevToolsUrl: process.env.SB_REACT_DEV ? 'http://localhost:8097' : undefined,
         })
 
@@ -1370,8 +1371,6 @@ function setupCspProtocol(curSession: Session) {
  * add for them.
  */
 const REFERER_OVERRIDES: ReadonlyArray<[urlPrefix: string, referer: string]> = [
-  // The analytics script 403s without one.
-  ['https://cdn.usefathom.com/', 'shieldbattery://app'],
   // YouTube's embedded player refuses to play without one, and requires it to be an http(s) URL
   // identifying the embedder.
   ['https://www.youtube-nocookie.com/embed/', 'https://shieldbattery.net/'],

@@ -24,7 +24,7 @@ pub const SECTION_ID: u32 = 0x74616253; // Sbat
 /// Version 2 changed no game logic. Replays from it on have UMS user selectable slots saved
 /// correctly, which was broken in SB replays before that; nothing currently needs to know this,
 /// but it makes it easy to tell if anything does in future.
-pub const GAME_LOGIC_VERSION: u16 = 0x6;
+pub const GAME_LOGIC_VERSION: u16 = 0x8;
 
 /// A change ShieldBattery makes to how BW plays. Each one makes some games simulate differently
 /// than they would in StarCraft: Remastered alone, so a game (or replay) applies a fix only if its
@@ -48,15 +48,28 @@ pub enum LogicFix {
     /// Units given somewhere to go while an attack had stalled them mid-move start walking again
     /// (`game_thread::restart_stalled_walk`).
     RestartStalledWalk,
+    /// Fog sprites and the pylon power fields the local client's UI makes take their sprite and
+    /// image records from a pool of their own, past the end of the simulation's pools, and making
+    /// a fog sprite leaves the synced random number generator untouched
+    /// (`bw_scr::client_sprite_pool`). How many of those exist depends on what each client sees
+    /// and selects, so taking them from the simulation's pools let a pool near its limit run out on
+    /// one client and not another.
+    ClientOnlySpritePool,
+    /// A larva, Hydralisk or Mutalisk that has been charged for a morph takes no other order from
+    /// a player's command until the morph starts (`game_thread::check_command_requirements`).
+    /// BW let such an order replace the morph order, which lost the morph and its cost.
+    UnstartedMorphRefusesOrders,
 }
 
 impl LogicFix {
-    pub const ALL: [LogicFix; 5] = [
+    pub const ALL: [LogicFix; 7] = [
         LogicFix::OrderQueueLimits,
         LogicFix::GasWorkerUnwalkableExit,
         LogicFix::NoneUnitCostMatches64Bit,
         LogicFix::HarvestCollisionRestore,
         LogicFix::RestartStalledWalk,
+        LogicFix::ClientOnlySpritePool,
+        LogicFix::UnstartedMorphRefusesOrders,
     ];
 
     /// The game logic version that introduced this fix.
@@ -67,6 +80,8 @@ impl LogicFix {
             LogicFix::NoneUnitCostMatches64Bit => 4,
             LogicFix::HarvestCollisionRestore => 5,
             LogicFix::RestartStalledWalk => 6,
+            LogicFix::ClientOnlySpritePool => 7,
+            LogicFix::UnstartedMorphRefusesOrders => 8,
         }
     }
 
@@ -76,15 +91,18 @@ impl LogicFix {
     ///
     /// Fixes without one leave replays of normal games playing back the same outside
     /// ShieldBattery: they either only change games where something has already gone wrong (an
-    /// exploit, or a unit in a state normal play doesn't reach), or make a build play the way
-    /// StarCraft: Remastered's other build already does.
+    /// exploit, a unit in a state normal play doesn't reach, a morph about to be lost along with
+    /// its cost, a sprite or image pool at its limit, or a unit type normal maps don't contain), or
+    /// make a build play the way StarCraft: Remastered's other build already does.
     pub const fn disable_bit(self) -> Option<u32> {
         match self {
             LogicFix::RestartStalledWalk => Some(1 << 0),
             LogicFix::OrderQueueLimits
             | LogicFix::GasWorkerUnwalkableExit
             | LogicFix::NoneUnitCostMatches64Bit
-            | LogicFix::HarvestCollisionRestore => None,
+            | LogicFix::HarvestCollisionRestore
+            | LogicFix::ClientOnlySpritePool
+            | LogicFix::UnstartedMorphRefusesOrders => None,
         }
     }
 

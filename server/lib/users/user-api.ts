@@ -1,5 +1,4 @@
 import { RouterContext } from '@koa/router'
-import bcrypt from 'bcrypt'
 import got from 'got'
 import httpErrors from 'http-errors'
 import Joi from 'joi'
@@ -38,6 +37,11 @@ import { RULES_VERSION } from '../../../common/policies/versions'
 import { CheckAllowedNameResponse } from '../../../common/typeshare'
 import { urlPath } from '../../../common/urls'
 import {
+  ADMIN_BAN_REASON_KINDS,
+  BAN_REASON_KIND_ENGLISH_LABELS,
+  BanReasonKind,
+} from '../../../common/users/ban-reasons'
+import {
   ClientProof,
   SignupChallengeResponse,
   SignupFields,
@@ -57,6 +61,12 @@ import {
 import { SbUser, SelfUser, toSelfUserJson } from '../../../common/users/sb-user'
 import { SbUserId } from '../../../common/users/sb-user-id'
 import { ClientSessionInfo } from '../../../common/users/session'
+import {
+  GetUserStaffActionsResponse,
+  STAFF_ACTIONS_LIST_LIMIT,
+  StaffAction,
+  StaffActionKind,
+} from '../../../common/users/staff-actions'
 import {
   AcceptPoliciesRequest,
   AcceptPoliciesResponse,
@@ -94,6 +104,7 @@ import {
   RequestPasswordResetRequest,
   ResetPasswordRequest,
   SEARCH_USERS_LIMIT,
+  SearchUsersRequest,
   SearchUsersResponse,
   toBanHistoryEntryJson,
   toUserIpInfoJson,
@@ -102,6 +113,15 @@ import {
   UserErrorCode,
   UsernameAvailableResponse,
 } from '../../../common/users/user-network'
+import {
+  AdminGetStaffNotesResponse,
+  AdminStaffNoteResponse,
+  AdminStaffNoteTextRequest,
+  STAFF_NOTE_MAX_LENGTH,
+  StaffNote,
+  toStaffNoteJson,
+} from '../../../common/users/user-staff-notes'
+import { getUserChannelEntryForUser } from '../chat/chat-models'
 import ChatService from '../chat/chat-service'
 import { UNIQUE_VIOLATION } from '../db/pg-error-codes'
 import transact from '../db/transaction'
@@ -112,7 +132,7 @@ import { getGameListSideData, LEGACY_INCLUDE_SHORT_SCHEMA } from '../games/game-
 import { getGamesForUser, getRecentGamesForUser, MatchHistoryViewer } from '../games/game-models'
 import { GamePointsRefundService } from '../games/game-points-refund-service'
 import { httpApi, httpBeforeAll } from '../http/http-api'
-import { httpBefore, httpDelete, httpGet, httpPost } from '../http/route-decorators'
+import { httpBefore, httpDelete, httpGet, httpPatch, httpPost } from '../http/route-decorators'
 import { joiLocale } from '../i18n/locale-validator'
 import { ImageService } from '../images/image-service'
 import { getRankingsForUser } from '../ladder/rankings'
@@ -124,6 +144,7 @@ import {
   getMatchmakingSeasonsByIds,
 } from '../matchmaking/models'
 import { updatePermissions } from '../models/permissions'
+import { getStaffActionsForUser } from '../moderation/staff-action-models'
 import { isElectronClient } from '../network/electron-clients'
 import { serverRsUrl } from '../network/server-rs-requests'
 import { checkAllPermissions, checkAnyPermission } from '../permissions/check-permissions'
@@ -138,12 +159,16 @@ import throttleMiddleware, {
   throttleByUserOrIp,
 } from '../throttle/middleware'
 import { Clock } from '../time/clock'
+import { joiSerialId } from '../validation/joi-serial-id'
 import { validateRequest } from '../validation/joi-validator'
 import { TypedPublisher } from '../websockets/typed-publisher'
+import { checkSessionAllowed, sessionRefusedError } from './account-deletion-service'
 import { BanEnacter } from './ban-enacter'
 import { isUserBanned, retrieveBanHistory } from './ban-models'
 import { joiClientIdentifiers } from './client-ids'
 import { MAX_ENCODED_BODY_LENGTH } from './client-proof'
+import { isDisposableEmail } from './disposable-email'
+import { isEmailBanned } from './email-bans'
 import { addEmailVerificationCode, getEmailVerificationsCount } from './email-verification-models'
 import { PasswordResetCleanupJob } from './password-reset-cleanup'
 import { addPasswordResetCode, usePasswordResetCode } from './password-reset-model'
@@ -171,11 +196,19 @@ import {
   findUserByName,
   findUsersById,
   findUsersByNamePrefix,
+  hashPassword,
   isUsernameAvailable,
   UserUpdatables,
 } from './user-model'
 import { UserRelationshipService } from './user-relationship-service'
 import { UserService } from './user-service'
+import {
+  addStaffNote,
+  deleteStaffNote,
+  findStaffNote,
+  retrieveStaffNotes,
+  updateStaffNote,
+} from './user-staff-note-models'
 import { getUserStats } from './user-stats-model'
 import { joiEmail, joiUserId, joiUsername } from './user-validators'
 
@@ -184,6 +217,8 @@ const MAX_ACCOUNTS_PER_MACHINE = isDev ? Number.MAX_SAFE_INTEGER : 5
 
 // Env var that lets us turn throttling off for testing
 const THROTTLING_DISABLED = Boolean(process.env.SB_DISABLE_THROTTLING ?? false)
+
+const EMAIL_BANNED_MESSAGE = 'This email address cannot be used'
 
 const accountCreationThrottle = createThrottle('accountcreation', {
   rate: 1,
@@ -286,10 +321,6 @@ function getMatchHistoryViewer(ctx: RouterContext): MatchHistoryViewer {
     userId: ctx.session?.user?.id,
     canSeeUnlistedGames: !!(permissions?.banUsers || permissions?.manageGameReports),
   }
-}
-
-function hashPass(password: string): Promise<string> {
-  return bcrypt.hash(password, 11 /* saltRounds */)
 }
 
 function sendVerificationEmail({
@@ -413,6 +444,10 @@ export class UserApi {
         }
       }
 
+      if (isDisposableEmail(email) || (await isEmailBanned(email))) {
+        throw new UserApiError(UserErrorCode.EmailBanned, EMAIL_BANNED_MESSAGE)
+      }
+
       let useSignupCode = false
       // NOTE(tec27): We don't check this in dev because it is very likely we have created a ton of
       // accounts with the same session ID. It is separate from the throttling disable, however,
@@ -449,7 +484,7 @@ export class UserApi {
         }
       }
     }
-    const hashedPassword = await hashPass(password)
+    const hashedPassword = await hashPassword(password)
 
     let completeIdentifiers: (() => Promise<void>) | undefined
     let createdUser: { user: SelfUser; permissions: SbPermissions; reused?: boolean } | undefined
@@ -511,7 +546,29 @@ export class UserApi {
     ) {
       throw new UserApiError(UserErrorCode.AccountBanned, 'This account has been banned')
     }
+    if (createdUser.reused) {
+      // A repeated signup stands in for a login to the account the first one created, so it is
+      // held to the same rule: no session for an account that is being deleted.
+      const deletionCheck = await checkSessionAllowed(createdUser.user.id)
+      if (deletionCheck.kind !== 'allowed') {
+        throw sessionRefusedError(deletionCheck)
+      }
+    }
+    // A client can sign up while it still holds another account's session. The new account's
+    // session replaces it, as logging in does, but only once the account exists so that a refused
+    // signup leaves the client logged in.
+    if (ctx.session) {
+      await ctx.deleteSession()
+    }
     await ctx.beginSession(createdUser.user.id, false, 'app')
+    // Checked now that the session exists, as logging in does: a deletion requested before this
+    // point ended only the sessions it found. That includes an account this request created, which
+    // can be logged in to, and have its deletion requested, from the moment it is stored.
+    const deletionRecheck = await checkSessionAllowed(createdUser.user.id)
+    if (deletionRecheck.kind !== 'allowed') {
+      await ctx.deleteSession()
+      throw sessionRefusedError(deletionRecheck)
+    }
 
     // No need to wait for this, if it fails they can just re-send the email later
     Promise.resolve()
@@ -665,7 +722,7 @@ export class UserApi {
         throw new UserApiError(UserErrorCode.InvalidCode, 'Password reset code is invalid')
       }
 
-      await this.userService.updateCurrentUser(userId, { password: await hashPass(password) })
+      await this.userService.updateCurrentUser(userId, { password: await hashPassword(password) })
     })
 
     ctx.status = 204
@@ -690,18 +747,29 @@ export class UserApi {
 
   /**
    * Finds users whose name starts with the given text, matching without regard to case. Meant for
-   * completing a name as it's typed, so it answers with a short list rather than paging.
+   * completing a name as it's typed, so it answers with a short list rather than paging. With a
+   * `channelId`, only members of that channel are found, and only a member of it or a server
+   * moderator may ask.
    */
   @httpGet('/search')
   @httpBefore(ensureLoggedIn, throttleMiddleware(userSearchThrottle, throttleByUser))
   async searchUsers(ctx: RouterContext): Promise<SearchUsersResponse> {
     const { query } = validateRequest(ctx, {
-      query: Joi.object<{ q: string }>({
+      query: Joi.object<SearchUsersRequest>({
         q: Joi.string().trim().min(1).max(USERNAME_MAXLENGTH).required(),
+        channelId: joiSerialId(),
       }).required(),
     })
 
-    return { users: await findUsersByNamePrefix(query.q, SEARCH_USERS_LIMIT) }
+    if (
+      query.channelId !== undefined &&
+      !ctx.session?.permissions.moderateChatChannels &&
+      !(await getUserChannelEntryForUser(ctx.session!.user.id, query.channelId))
+    ) {
+      throw new UserApiError(UserErrorCode.NotFound, 'channel not found')
+    }
+
+    return { users: await findUsersByNamePrefix(query.q, SEARCH_USERS_LIMIT, query.channelId) }
   }
 
   /**
@@ -1131,6 +1199,9 @@ export class UserApi {
     if (!user) {
       throw new httpErrors.BadRequest('User not found')
     }
+    if (isDisposableEmail(user.email) || (await isEmailBanned(user.email))) {
+      throw new UserApiError(UserErrorCode.EmailBanned, EMAIL_BANNED_MESSAGE)
+    }
 
     const emailVerificationsCount = await getEmailVerificationsCount({
       id: user.id,
@@ -1172,11 +1243,13 @@ export class UserApi {
       throw new UserApiError(UserErrorCode.NotFound, 'user not found')
     }
 
-    const emailVerified = await this.userService.verifyEmail({
+    const result = await this.userService.verifyEmail({
       userId: user.id,
       code,
     })
-    if (!emailVerified) {
+    if (result === 'emailBanned') {
+      throw new UserApiError(UserErrorCode.EmailBanned, EMAIL_BANNED_MESSAGE)
+    } else if (result === 'invalidCode') {
       throw new UserApiError(UserErrorCode.InvalidCode, 'invalid code')
     }
 
@@ -1348,6 +1421,91 @@ export class UserApi {
   }
 }
 
+/**
+ * Returns the IDs of every user `actions` refer to: their actors, their targets, and the users named
+ * in their details.
+ */
+function getStaffActionUserIds(actions: ReadonlyArray<StaffAction>): SbUserId[] {
+  const userIds = new Set<SbUserId>()
+  for (const action of actions) {
+    if (action.actorId !== undefined) {
+      userIds.add(action.actorId)
+    }
+    if (action.targetUserId !== undefined) {
+      userIds.add(action.targetUserId)
+    }
+
+    switch (action.kind) {
+      case StaffActionKind.ChannelUnban:
+        if (action.details.bannedBy !== undefined) {
+          userIds.add(action.details.bannedBy)
+        }
+        break
+      case StaffActionKind.ChannelClose:
+      case StaffActionKind.ChannelOwnershipTransfer:
+        if (action.details.previousOwnerId !== undefined) {
+          userIds.add(action.details.previousOwnerId)
+        }
+        break
+      case StaffActionKind.AvatarRemoval:
+      case StaffActionKind.PermissionEdit:
+      case StaffActionKind.StaffBadgeChange:
+      case StaffActionKind.ChannelKick:
+      case StaffActionKind.ChannelBan:
+      case StaffActionKind.ChatMessageDelete:
+      case StaffActionKind.ReviewRequestDismissal:
+      case StaffActionKind.ChannelRename:
+      case StaffActionKind.ChannelReopen:
+      case StaffActionKind.ChannelDelete:
+        break
+      default:
+        assertUnreachable(action)
+    }
+  }
+  return Array.from(userIds)
+}
+
+/** Staff notes are for anyone who moderates players: those who ban and those who handle reports. */
+const checkStaffNotePermissions = checkAnyPermission('banUsers', 'manageGameReports')
+
+/** Trims the text, rejecting text that is empty once trimmed or longer than the limit. */
+function joiStaffNoteText() {
+  return Joi.string().trim().max(STAFF_NOTE_MAX_LENGTH).required()
+}
+
+/**
+ * Throws unless `userId` exists and has a note `noteId` that `authorId` wrote. Only a note's author
+ * may change or delete it, whatever other permissions anyone else holds.
+ */
+async function ensureStaffNoteAuthor({
+  userId,
+  noteId,
+  authorId,
+}: {
+  userId: SbUserId
+  noteId: string
+  authorId: SbUserId
+}): Promise<void> {
+  const [user, note] = await Promise.all([findUserById(userId), findStaffNote(noteId)])
+  if (!user) {
+    throw new UserApiError(UserErrorCode.NotFound, 'user not found')
+  }
+  if (!note || note.userId !== userId) {
+    throw new UserApiError(UserErrorCode.NotFound, 'note not found')
+  }
+  if (note.authorId !== authorId) {
+    throw new UserApiError(UserErrorCode.NotAuthor, 'only the author of a note can change it')
+  }
+}
+
+async function toStaffNoteResponse(note: StaffNote): Promise<AdminStaffNoteResponse> {
+  const author = note.authorId !== undefined ? await findUserById(note.authorId) : undefined
+  return {
+    note: toStaffNoteJson(note),
+    users: author ? [author] : [],
+  }
+}
+
 @httpApi('/admin/users')
 @httpBeforeAll(convertUserApiErrors, ensureLoggedIn)
 export class AdminUserApi {
@@ -1398,7 +1556,19 @@ export class AdminUserApi {
       }),
       body: Joi.object<AdminBanUserRequest>({
         endTime: Joi.date().timestamp().min(Date.now()).required(),
-        reason: Joi.string(),
+        reasonKind: Joi.string().valid(...ADMIN_BAN_REASON_KINDS),
+        // A preset other than `Other` is shown to the player as its own label, so it can't also
+        // carry free text. Without a preset, the text is a free-text reason.
+        reason: Joi.string()
+          .max(500)
+          .when('reasonKind', {
+            is: Joi.exist().invalid(BanReasonKind.Other),
+            then: Joi.forbidden(),
+          }),
+        adminNotes: Joi.string().max(500),
+        // Origin references are best effort, so malformed values are dropped rather than rejected.
+        gameId: Joi.any(),
+        gameReportId: Joi.any(),
       }).required(),
     })
 
@@ -1411,13 +1581,24 @@ export class AdminUserApi {
       throw new UserApiError(UserErrorCode.NotFound, 'user not found')
     }
 
+    // The player is shown the preset's label. Storing its English text as well keeps the reason
+    // readable for clients that don't know the preset.
+    const reason =
+      body.reasonKind !== undefined && body.reasonKind !== BanReasonKind.Other
+        ? BAN_REASON_KIND_ENGLISH_LABELS[body.reasonKind]
+        : body.reason
+
     const [ban, bannedBy] = await Promise.all([
       this.banEnacter.enactBan({
         targetId: user.id,
         bannedBy: ctx.session!.user.id,
         endTime: new Date(body.endTime),
-        reason: body.reason,
+        reason,
+        reasonKind: body.reasonKind,
+        adminNotes: body.adminNotes,
         source: BanSource.Admin,
+        gameId: body.gameId,
+        gameReportId: body.gameReportId,
       }),
       findUserById(ctx.session!.user.id),
     ])
@@ -1557,6 +1738,9 @@ export class AdminUserApi {
           otherwise: Joi.forbidden(),
         }),
         adminNotes: Joi.string().max(500),
+        // Origin references are best effort, so malformed values are dropped rather than rejected.
+        gameId: Joi.any(),
+        gameReportId: Joi.any(),
       }).required(),
     })
 
@@ -1572,6 +1756,8 @@ export class AdminUserApi {
       reason: body.reason,
       restrictedBy: ctx.session!.user.id,
       adminNotes: body.adminNotes,
+      gameId: body.gameId,
+      gameReportId: body.gameReportId,
     })
 
     const restrictingUser = await findUserById(ctx.session!.user.id)
@@ -1723,7 +1909,11 @@ export class AdminUserApi {
       throw new UserApiError(UserErrorCode.NotFound, 'user not found')
     }
 
-    const userInfo = await this.userService.updateUserAvatar(params.id, undefined, ctx)
+    const userInfo = await this.userService.removeUserAvatarAsStaff(
+      params.id,
+      ctx.session!.user.id,
+      ctx,
+    )
 
     // NOTE: `userInfo.user` is a `SelfUser` (includes email), so we build the `SbUser` response
     // explicitly rather than reusing it wholesale.
@@ -1750,12 +1940,152 @@ export class AdminUserApi {
       }).required(),
     })
 
-    const user = await this.userService.updateUserStaffBadge(params.id, body.staffBadge, ctx)
+    const user = await this.userService.updateUserStaffBadge(
+      params.id,
+      body.staffBadge,
+      ctx.session!.user.id,
+      ctx,
+    )
     if (!user) {
       throw new UserApiError(UserErrorCode.NotFound, 'user not found')
     }
 
     return { user }
+  }
+
+  @httpGet('/:id/staff-actions')
+  @httpBefore(checkAllPermissions('banUsers'))
+  async getStaffActions(ctx: RouterContext): Promise<GetUserStaffActionsResponse> {
+    const { params } = validateRequest(ctx, {
+      params: Joi.object<{ id: SbUserId }>({
+        id: joiUserId().required(),
+      }).required(),
+    })
+
+    const [user, { actions, total }] = await Promise.all([
+      findUserById(params.id),
+      getStaffActionsForUser(params.id, { limit: STAFF_ACTIONS_LIST_LIMIT }),
+    ])
+    if (!user) {
+      throw new UserApiError(UserErrorCode.NotFound, 'user not found')
+    }
+
+    const otherUserIds = getStaffActionUserIds(actions).filter(id => id !== user.id)
+    const otherUsers = otherUserIds.length ? await findUsersById(otherUserIds) : []
+
+    ctx.set('Cache-Control', 'private, no-store')
+    return {
+      actions,
+      total,
+      users: otherUsers.concat(user),
+    }
+  }
+
+  @httpGet('/:id/notes')
+  @httpBefore(checkStaffNotePermissions)
+  async getStaffNotes(ctx: RouterContext): Promise<AdminGetStaffNotesResponse> {
+    const { params } = validateRequest(ctx, {
+      params: Joi.object<{ id: SbUserId }>({
+        id: joiUserId().required(),
+      }).required(),
+    })
+
+    const [user, notes] = await Promise.all([
+      findUserById(params.id),
+      retrieveStaffNotes(params.id),
+    ])
+    if (!user) {
+      throw new UserApiError(UserErrorCode.NotFound, 'user not found')
+    }
+
+    const authorIds = Array.from(
+      new Set(notes.map(n => n.authorId).filter((i): i is SbUserId => i !== undefined)),
+    )
+    const authors = authorIds.length ? await findUsersById(authorIds) : []
+
+    ctx.set('Cache-Control', 'private, no-store')
+    return {
+      notes: notes.map(n => toStaffNoteJson(n)),
+      users: authors,
+    }
+  }
+
+  @httpPost('/:id/notes')
+  @httpBefore(checkStaffNotePermissions)
+  async createStaffNote(ctx: RouterContext): Promise<AdminStaffNoteResponse> {
+    const { params, body } = validateRequest(ctx, {
+      params: Joi.object<{ id: SbUserId }>({
+        id: joiUserId().required(),
+      }).required(),
+      body: Joi.object<AdminStaffNoteTextRequest>({
+        text: joiStaffNoteText(),
+      }).required(),
+    })
+
+    const user = await findUserById(params.id)
+    if (!user) {
+      throw new UserApiError(UserErrorCode.NotFound, 'user not found')
+    }
+
+    const note = await addStaffNote({
+      userId: user.id,
+      authorId: ctx.session!.user.id,
+      text: body.text,
+    })
+
+    return await toStaffNoteResponse(note)
+  }
+
+  @httpPatch('/:id/notes/:noteId')
+  @httpBefore(checkStaffNotePermissions)
+  async editStaffNote(ctx: RouterContext): Promise<AdminStaffNoteResponse> {
+    const { params, body } = validateRequest(ctx, {
+      params: Joi.object<{ id: SbUserId; noteId: string }>({
+        id: joiUserId().required(),
+        noteId: Joi.string().uuid().required(),
+      }).required(),
+      body: Joi.object<AdminStaffNoteTextRequest>({
+        text: joiStaffNoteText(),
+      }).required(),
+    })
+
+    const authorId = ctx.session!.user.id
+    await ensureStaffNoteAuthor({ userId: params.id, noteId: params.noteId, authorId })
+
+    const note = await updateStaffNote({
+      noteId: params.noteId,
+      userId: params.id,
+      authorId,
+      text: body.text,
+    })
+    if (!note) {
+      // Deleted between the check above and the update
+      throw new UserApiError(UserErrorCode.NotFound, 'note not found')
+    }
+
+    return await toStaffNoteResponse(note)
+  }
+
+  @httpDelete('/:id/notes/:noteId')
+  @httpBefore(checkStaffNotePermissions)
+  async removeStaffNote(ctx: RouterContext): Promise<void> {
+    const { params } = validateRequest(ctx, {
+      params: Joi.object<{ id: SbUserId; noteId: string }>({
+        id: joiUserId().required(),
+        noteId: Joi.string().uuid().required(),
+      }).required(),
+    })
+
+    const authorId = ctx.session!.user.id
+    await ensureStaffNoteAuthor({ userId: params.id, noteId: params.noteId, authorId })
+
+    const deleted = await deleteStaffNote({ noteId: params.noteId, userId: params.id, authorId })
+    if (!deleted) {
+      // Deleted between the check above and this delete
+      throw new UserApiError(UserErrorCode.NotFound, 'note not found')
+    }
+
+    ctx.status = 204
   }
 
   @httpGet('/:searchTerm')

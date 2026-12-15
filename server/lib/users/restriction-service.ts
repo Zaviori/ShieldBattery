@@ -9,11 +9,14 @@ import {
 } from '../../../common/users/restrictions'
 import { SbUserId } from '../../../common/users/sb-user-id'
 import transact from '../db/transaction'
+import { findUsersInGame } from '../games/game-models'
+import logger from '../logging/logger'
 import NotificationService from '../notifications/notification-service'
 import { Clock } from '../time/clock'
 import { UserSocketsManager } from '../websockets/socket-groups'
 import { TypedPublisher } from '../websockets/typed-publisher'
 import { ClientIdentifierBuffer, MIN_IDENTIFIER_MATCHES } from './client-ids'
+import { resolvePunishmentOrigin } from './punishment-origin'
 import {
   checkMultipleRestrictions,
   checkRestriction,
@@ -45,6 +48,42 @@ function toRestrictionsChangedEvent(
       reason: r.reason,
     })),
   }
+}
+
+/**
+ * Returns the ids of the restrictions whose origin game can be shown to the restricted user.
+ *
+ * A restriction cascades to accounts connected to the target, and a moderator can start one from a
+ * game the target wasn't in, so a user is only pointed at the origin game if they took part in it.
+ * Only the game is ever exposed to them, never the report behind the restriction. If the lookup
+ * fails the restrictions are treated as having no visible game, so the notification still goes out.
+ */
+async function findVisibleOriginGames(
+  restrictions: ReadonlyArray<UserRestriction>,
+): Promise<Set<string>> {
+  const usersByGame = new Map<string, Set<SbUserId>>()
+  for (const r of restrictions) {
+    if (r.gameId !== undefined) {
+      const users = usersByGame.get(r.gameId) ?? new Set<SbUserId>()
+      users.add(r.userId)
+      usersByGame.set(r.gameId, users)
+    }
+  }
+
+  const visible = new Set<string>()
+  for (const [gameId, users] of usersByGame) {
+    try {
+      const participants = new Set(await findUsersInGame(gameId, Array.from(users)))
+      for (const r of restrictions) {
+        if (r.gameId === gameId && participants.has(r.userId)) {
+          visible.add(r.id)
+        }
+      }
+    } catch (err) {
+      logger.error({ err }, 'error checking participation in a restriction origin game')
+    }
+  }
+  return visible
 }
 
 @singleton()
@@ -95,6 +134,8 @@ export class RestrictionService {
     reason,
     restrictedBy,
     adminNotes,
+    gameId,
+    gameReportId,
   }: {
     targetId: SbUserId
     kind: RestrictionKind
@@ -102,8 +143,13 @@ export class RestrictionService {
     reason?: RestrictionReason
     restrictedBy?: SbUserId
     adminNotes?: string
+    /** Unverified; dropped unless it names an existing game. */
+    gameId?: unknown
+    /** Unverified; dropped unless it names a report involving the target. */
+    gameReportId?: unknown
   }) {
     const restrictionEntries = await transact(async client => {
+      const origin = await resolvePunishmentOrigin({ targetId, gameId, gameReportId }, client)
       const connectedUsers = await findConnectedUsers(targetId, MIN_IDENTIFIER_MATCHES, client)
       const users = connectedUsers.concat(targetId)
 
@@ -118,6 +164,8 @@ export class RestrictionService {
           restrictedBy,
           reason,
           adminNotes,
+          gameId: origin.gameId,
+          gameReportId: origin.gameReportId,
         },
         client,
       )
@@ -286,6 +334,7 @@ export class RestrictionService {
 
   private async notifyRestrictionChange(restrictions: UserRestriction[]) {
     await this.publishActiveRestrictions(restrictions.map(r => r.userId))
+    const visibleGameIds = await findVisibleOriginGames(restrictions)
     await Promise.all(
       restrictions.map(r =>
         this.notificationService.addNotification({
@@ -295,6 +344,7 @@ export class RestrictionService {
             kind: r.kind,
             endTime: Number(r.endTime),
             reason: r.reason,
+            gameId: visibleGameIds.has(r.id) ? r.gameId : undefined,
           },
         }),
       ),

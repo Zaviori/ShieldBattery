@@ -31,6 +31,7 @@ import { monotonicNow } from '../time/monotonic-now'
 import { ActivityStatusService } from '../users/activity-status-service'
 import { RestrictionService } from '../users/restriction-service'
 import { findUsersById } from '../users/user-model'
+import { ClientSocketsGroup, ClientSocketsManager } from '../websockets/socket-groups'
 import { TypedPublisher } from '../websockets/typed-publisher'
 import { GameLifecycleEvents } from './game-lifecycle-events'
 import { cancelGame, finalizeGameSetupCancellation, updateGameConfig } from './game-models'
@@ -563,6 +564,12 @@ export interface LobbyViolationStager {
  */
 export const LOBBY_VIOLATION_STAGER = 'LobbyViolationStager'
 
+interface LoadClients {
+  /** The client ID of the app instance each player launched the game from. */
+  clientIds: Map<SbUserId, string>
+  reconnected: Set<ClientSocketsGroup>
+}
+
 @singleton()
 export class GameLoader {
   private pendingCancellations = new Map<
@@ -591,6 +598,13 @@ export class GameLoader {
   // Maps game id -> loading data
   private loadingGames = IMap<string, LoadingData>()
   private recentlyLoadedGames = new Set<string>()
+  /**
+   * Maps game id -> the app instance each player is loading the game on, and the socket groups of
+   * those instances that connected after the load started and were subscribed to its updates.
+   * Those groups aren't necessarily the clients `GameplayActivityRegistry` returns for the players,
+   * so they're tracked here to be unsubscribed when the load ends.
+   */
+  private loadClients = new Map<string, LoadClients>()
 
   private gameLoadRequestsTotalMetric = new Counter({
     name: 'shieldbattery_game_loader_requests_total',
@@ -615,7 +629,34 @@ export class GameLoader {
     private netcodeV2Service: NetcodeV2Service,
     private activityStatusService: ActivityStatusService,
     private gameLifecycleEvents: GameLifecycleEvents,
-  ) {}
+    clientSocketsManager: ClientSocketsManager,
+  ) {
+    // A player's site connection can drop and come back mid-load, which gives their app a new
+    // socket group that isn't subscribed to the load's updates (most importantly its cancellation).
+    clientSocketsManager.on('newClient', client => this.subscribeReconnectedClient(client))
+  }
+
+  /**
+   * Subscribes a newly connected socket group to the updates of any load its app instance is part
+   * of. A user can be connected from several app instances at once, and only the one that launched
+   * the game may receive the load's updates, so the group's client ID has to be the one the load
+   * started on.
+   */
+  private subscribeReconnectedClient(client: ClientSocketsGroup) {
+    for (const [gameId, { clientIds, reconnected }] of this.loadClients) {
+      if (clientIds.get(client.userId) === client.clientId) {
+        client.subscribe(gameUserPath(gameId, client.userId))
+        reconnected.add(client)
+      }
+    }
+  }
+
+  private unsubscribeReconnectedClients(gameId: string) {
+    for (const client of this.loadClients.get(gameId)?.reconnected ?? []) {
+      client.unsubscribe(gameUserPath(gameId, client.userId))
+    }
+    this.loadClients.delete(gameId)
+  }
 
   /**
    * Starts the process of loading a new game.
@@ -808,6 +849,7 @@ export class GameLoader {
     const activeClients = allUserIds
       .map(userId => this.activityRegistry.getClientForUser(userId))
       .filter(c => !!c)
+    this.unsubscribeReconnectedClients(gameId)
     for (const client of activeClients) {
       client.unsubscribe(gameUserPath(gameId, client.userId))
       // Marking the players as in-game before the load is resolved means the lobby/matchmaking
@@ -1207,6 +1249,7 @@ export class GameLoader {
         for (const client of activeClients) {
           client.unsubscribe(gameUserPath(gameId, client.userId))
         }
+        this.unsubscribeReconnectedClients(gameId)
       })
       .catch(err => {
         log.error({ err }, 'error unsubscribing client')
@@ -1361,6 +1404,10 @@ export class GameLoader {
       for (const client of activeClients) {
         client.subscribe(gameUserPath(gameId, client.userId))
       }
+      this.loadClients.set(gameId, {
+        clientIds: new Map(activeClients.map(c => [c.userId, c.clientId])),
+        reconnected: new Set(),
+      })
 
       const hasMultipleHumans = players.length > 1
       if (hasMultipleHumans && !this.netcodeV2Service.isEnabled()) {

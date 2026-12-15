@@ -24,6 +24,7 @@ use crate::recurse_checked_mutex::Mutex as RecurseCheckedMutex;
 use crate::sync::DumbSpinLock;
 use crate::windows;
 
+use super::client_sprite_pool::{ClientSpritePool, ClientSpritePoolAnalysis};
 use super::{
     BottomOverpan, BwInitError, BwScr, ChatInjection, ClickFeedback, GrabPan, LinkedList,
     MinimapDrawHooks, ObserverUiCallbacks, PaletteColorLookup, PlacementOverlayPools, PylonAuras,
@@ -182,6 +183,12 @@ impl BwScr {
         let check_unit_resources_and_supply = analysis
             .check_unit_resources_and_supply()
             .ok_or("check_unit_resources_and_supply")?;
+        let check_order_requirements = analysis
+            .check_order_requirements()
+            .ok_or("check_order_requirements")?;
+        let check_tech_use_requirements = analysis
+            .check_tech_use_requirements()
+            .ok_or("check_tech_use_requirements")?;
         let check_cached_resources = analysis
             .check_cached_resources()
             .ok_or("check_cached_resources")?;
@@ -632,10 +639,20 @@ impl BwScr {
             warn!("Analysis could not find the delayed control activations");
         }
         let pylon_auras = PylonAuras::analyze(&mut analysis, ctx);
+        let client_sprite_pool =
+            ClientSpritePool::new(ClientSpritePoolAnalysis::analyze(&mut analysis, ctx));
         let mission_dialog_openers = analysis
             .open_defeat_mission_dialog()
             .zip(analysis.open_victory_mission_dialog());
         let show_game_message = analysis.show_game_message();
+        let activate_selection_hotkey = analysis.activate_selection_hotkey();
+        let center_and_activate_selection_hotkey = analysis.center_and_activate_selection_hotkey();
+        if activate_selection_hotkey.is_none() || center_and_activate_selection_hotkey.is_none() {
+            warn!(
+                "Analysis could not find the control group recall; a group recalled right after \
+                 a change to it selects its old units"
+            );
+        }
         let set_follow_unit = analysis.set_follow_unit();
         if set_follow_unit.is_none() {
             warn!("Analysis could not find the game's unit follow; watchers get the game's own");
@@ -811,6 +828,7 @@ impl BwScr {
             free_fow_sprites,
             free_images,
             free_orders,
+            client_sprite_pool,
             uses_new_join_param_variant,
             status_screen_funcs,
             original_status_screen_update,
@@ -873,6 +891,8 @@ impl BwScr {
             do_next_queued_order,
             order_attack_unit,
             check_unit_resources_and_supply,
+            check_order_requirements,
+            check_tech_use_requirements,
             unit_cost_cache,
             step_game,
             update_unit_visibility,
@@ -904,6 +924,8 @@ impl BwScr {
             pylon_auras,
             mission_dialog_openers,
             show_game_message,
+            activate_selection_hotkey,
+            center_and_activate_selection_hotkey,
             set_follow_unit,
             rollback_ranges,
             starcraft_tls_index: SendPtr(starcraft_tls_index),

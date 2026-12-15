@@ -7,6 +7,7 @@ import {
   ALL_CHANNEL_NOTIFICATION_LEVELS,
   CHANNEL_BANS_LIMIT,
   CHANNEL_INVITE_LINKS_LIMIT,
+  CHANNEL_MEMBERSHIP_CHECK_LIMIT,
   CHANNEL_USER_PERMISSIONS_LIMIT,
   ChannelPermissions,
   ChatServiceErrorCode,
@@ -19,7 +20,9 @@ import {
   GetChannelHistoryServerResponse,
   GetChannelInfoResponse,
   GetChannelInviteLinkResponse,
+  GetChannelMembershipResponse,
   GetChannelUserPermissionsResponse,
+  GetChannelUsersResponse,
   GetChatUserProfileResponse,
   GetOwnChannelInviteLinkResponse,
   InitialChannelData,
@@ -61,9 +64,12 @@ import { checkAllPermissions } from '../permissions/check-permissions'
 import ensureLoggedIn from '../session/ensure-logged-in'
 import createThrottle from '../throttle/create-throttle'
 import throttleMiddleware, { throttleByUser, throttleMiddlewareFunc } from '../throttle/middleware'
+import { joiUserId } from '../users/user-validators'
+import { joiSerialId } from '../validation/joi-serial-id'
 import { joiTimestampMillis } from '../validation/joi-timestamp'
 import { validateRequest } from '../validation/joi-validator'
 import { json } from '../validation/json-validator'
+import { getUsersForChannel } from './chat-models'
 import ChatService, { ChatServiceError } from './chat-service'
 import { createInviteLinkBodySchema } from './invite-link-settings-schema'
 
@@ -196,7 +202,6 @@ const channelBansThrottle = createThrottle('chatchannelbans', {
   window: 60000,
 })
 
-const joiSerialId = () => Joi.number().min(1)
 const channelNameSchema = () => Joi.string().max(CHANNEL_MAXLENGTH).pattern(CHANNEL_PATTERN)
 
 const channelIdParamsSchema = () =>
@@ -651,11 +656,50 @@ export class ChatApi {
     return []
   }
 
+  /**
+   * @deprecated Use `/:channelId/users3` instead.
+   */
   @httpGet('/:channelId/users2')
   @httpBefore(throttleMiddleware(retrievalThrottle, throttleByUser))
   async getChannelUsers(ctx: RouterContext): Promise<SbUser[]> {
     const channelId = getValidatedChannelId(ctx)
+    const { users } = await this.chatService.getChannelUsers({
+      channelId,
+      userId: ctx.session!.user.id,
+    })
+    return users
+  }
+
+  @httpGet('/:channelId/users3')
+  @httpBefore(throttleMiddleware(retrievalThrottle, throttleByUser))
+  async getChannelUsers3(ctx: RouterContext): Promise<GetChannelUsersResponse> {
+    const channelId = getValidatedChannelId(ctx)
     return await this.chatService.getChannelUsers({ channelId, userId: ctx.session!.user.id })
+  }
+
+  @httpGet('/:channelId/membership')
+  @httpBefore(throttleMiddleware(retrievalThrottle, throttleByUser))
+  async getChannelMembership(ctx: RouterContext): Promise<GetChannelMembershipResponse> {
+    const {
+      params: { channelId },
+      query: { u: userIds },
+    } = validateRequest(ctx, {
+      params: channelIdParamsSchema(),
+      query: Joi.object<{ u: SbUserId[] }>({
+        u: Joi.array()
+          .items(joiUserId())
+          .single()
+          .min(1)
+          .max(CHANNEL_MEMBERSHIP_CHECK_LIMIT)
+          .required(),
+      }).required(),
+    })
+
+    return await this.chatService.getChannelMembership({
+      channelId,
+      userId: ctx.session!.user.id,
+      userIds,
+    })
   }
 
   @httpPost('/:channelId/user-preferences')
@@ -964,11 +1008,7 @@ export class AdminChatApi {
   @httpGet('/:channelId/users')
   async getChannelUsers(ctx: RouterContext): Promise<SbUser[]> {
     const channelId = getValidatedChannelId(ctx)
-    return await this.chatService.getChannelUsers({
-      channelId,
-      userId: ctx.session!.user.id,
-      isAdmin: true,
-    })
+    return await getUsersForChannel(channelId)
   }
 
   @httpDelete('/:channelId/messages/:messageId')
@@ -1004,25 +1044,25 @@ export class AdminChatApi {
       }),
     })
 
-    return await this.chatService.renameChannel(channelId, name)
+    return await this.chatService.renameChannel(channelId, name, ctx.session!.user.id)
   }
 
   @httpPost('/:channelId/close')
   async closeChannel(ctx: RouterContext): Promise<EditChannelResponse> {
     const channelId = getValidatedChannelId(ctx)
-    return await this.chatService.closeChannel(channelId)
+    return await this.chatService.closeChannel(channelId, ctx.session!.user.id)
   }
 
   @httpPost('/:channelId/reopen')
   async reopenChannel(ctx: RouterContext): Promise<EditChannelResponse> {
     const channelId = getValidatedChannelId(ctx)
-    return await this.chatService.reopenChannel(channelId)
+    return await this.chatService.reopenChannel(channelId, ctx.session!.user.id)
   }
 
   @httpDelete('/:channelId')
   async deleteChannel(ctx: RouterContext): Promise<void> {
     const channelId = getValidatedChannelId(ctx)
-    await this.chatService.deleteChannel(channelId)
+    await this.chatService.deleteChannel(channelId, ctx.session!.user.id)
     ctx.status = 204
   }
 }

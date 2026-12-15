@@ -6,9 +6,11 @@ import {
   GetModerationActionsResponse,
 } from '../../common/moderation-actions'
 import { apiUrl, urlPath } from '../../common/urls'
+import { AdminGetAccountDeletionResponse } from '../../common/users/account-deletion'
 import { SbPermissions } from '../../common/users/permissions'
 import { SbUser } from '../../common/users/sb-user'
 import { SbUserId } from '../../common/users/sb-user-id'
+import { GetUserStaffActionsResponse } from '../../common/users/staff-actions'
 import {
   AdminApplyRestrictionRequest,
   AdminApplyRestrictionResponse,
@@ -33,8 +35,14 @@ import {
   GetUserByNameResponse,
   GetUserProfileResponse,
   GetUserRankingHistoryResponse,
+  SearchUsersRequest,
   SearchUsersResponse,
 } from '../../common/users/user-network'
+import {
+  AdminGetStaffNotesResponse,
+  AdminStaffNoteResponse,
+  AdminStaffNoteTextRequest,
+} from '../../common/users/user-staff-notes'
 import { ThunkAction } from '../dispatch-registry'
 import { buildGameListSearchParams } from '../games/game-filter-url'
 import logger from '../logging/logger'
@@ -55,6 +63,19 @@ export function navigateToUserProfile(
   transitionFn = push,
 ) {
   transitionFn(urlPath`/users/${userId}/${username}/${tab ?? ''}`)
+}
+
+/**
+ * Navigates to a user's admin punishments page, carrying the game a moderator started from so the
+ * ban or restriction they apply there can record it.
+ */
+export function navigateToUserPunishmentsForGame(
+  userId: SbUserId,
+  username: string,
+  gameId: string,
+) {
+  const params = new URLSearchParams({ gameId })
+  push(urlPath`/users/${userId}/${username}/${UserProfileSubPage.Admin}/punishments?${params}`)
 }
 
 const EXPANDED_RANKS_PARAM = 'ranks'
@@ -198,12 +219,19 @@ export function findUserByName(name: string, spec: RequestHandlingSpec<SbUser>):
 }
 
 /**
- * Finds users whose name starts with `query`, without regard to case, merging them into the store.
- * Resolves to them shortest name first.
+ * Finds users whose name starts with `q`, without regard to case, merging them into the store. With
+ * a `channelId`, only that channel's members are found. Resolves to them shortest name first.
  */
-export function searchUsers(query: string, spec: RequestHandlingSpec<SbUser[]>): ThunkAction {
+export function searchUsers(
+  { q, channelId }: SearchUsersRequest,
+  spec: RequestHandlingSpec<SbUser[]>,
+): ThunkAction {
   return abortableThunk(spec, async dispatch => {
-    const { users } = await fetchJson<SearchUsersResponse>(apiUrl`users/search?q=${query}`, {
+    const params = new URLSearchParams({ q })
+    if (channelId !== undefined) {
+      params.set('channelId', String(channelId))
+    }
+    const { users } = await fetchJson<SearchUsersResponse>(apiUrl`users/search?${params}`, {
       signal: spec.signal,
     })
     dispatch({ type: '@users/loadUsers', payload: users })
@@ -280,7 +308,15 @@ export function adminGetUserBanHistory(
 }
 
 export function adminBanUser(
-  { userId, endTime, reason }: { userId: SbUserId; endTime: number; reason?: string },
+  {
+    userId,
+    endTime,
+    reasonKind,
+    reason,
+    adminNotes,
+    gameId,
+    gameReportId,
+  }: { userId: SbUserId } & AdminBanUserRequest,
   spec: RequestHandlingSpec<AdminBanUserResponse>,
 ): ThunkAction {
   return abortableThunk(spec, async dispatch => {
@@ -288,7 +324,11 @@ export function adminBanUser(
       method: 'POST',
       body: encodeBodyAsParams<AdminBanUserRequest>({
         endTime,
+        reasonKind,
         reason,
+        adminNotes,
+        ...(gameId ? { gameId } : {}),
+        ...(gameReportId ? { gameReportId } : {}),
       }),
       signal: spec.signal,
     })
@@ -337,6 +377,8 @@ export function adminGetModerationActions(
     if (query.kinds !== undefined) params.set('kinds', query.kinds)
     if (query.banSource !== undefined) params.set('banSource', query.banSource)
     if (query.restrictionKind !== undefined) params.set('restrictionKind', query.restrictionKind)
+    if (query.userId !== undefined) params.set('userId', String(query.userId))
+    if (query.moderatorId !== undefined) params.set('moderatorId', String(query.moderatorId))
     if (query.cursor !== undefined) params.set('cursor', query.cursor)
 
     const res = await fetchJson<GetModerationActionsResponse>(
@@ -443,6 +485,8 @@ export function adminApplyRestriction(
     endTime,
     reason,
     adminNotes,
+    gameId,
+    gameReportId,
   }: { userId: SbUserId } & AdminApplyRestrictionRequest,
   spec: RequestHandlingSpec<AdminApplyRestrictionResponse>,
 ): ThunkAction {
@@ -456,6 +500,8 @@ export function adminApplyRestriction(
           endTime,
           reason,
           adminNotes,
+          ...(gameId ? { gameId } : {}),
+          ...(gameReportId ? { gameReportId } : {}),
         }),
         signal: spec.signal,
       },
@@ -485,6 +531,94 @@ export function adminLiftRestriction(
     dispatch({ type: '@users/loadUsers', payload: res.users })
 
     return res
+  })
+}
+
+export function adminGetAccountDeletion(
+  userId: SbUserId,
+  spec: RequestHandlingSpec<AdminGetAccountDeletionResponse>,
+): ThunkAction {
+  return abortableThunk(spec, async () => {
+    return await fetchJson<AdminGetAccountDeletionResponse>(
+      apiUrl`admin/account-deletions/${userId}`,
+      { signal: spec.signal },
+    )
+  })
+}
+
+export function adminGetStaffNotes(
+  userId: SbUserId,
+  spec: RequestHandlingSpec<AdminGetStaffNotesResponse>,
+): ThunkAction {
+  return abortableThunk(spec, async dispatch => {
+    const res = await fetchJson<AdminGetStaffNotesResponse>(apiUrl`admin/users/${userId}/notes`, {
+      signal: spec.signal,
+    })
+    dispatch({ type: '@users/loadUsers', payload: res.users })
+
+    return res
+  })
+}
+
+export function adminGetUserStaffActions(
+  userId: SbUserId,
+  spec: RequestHandlingSpec<GetUserStaffActionsResponse>,
+): ThunkAction {
+  return abortableThunk(spec, async dispatch => {
+    const res = await fetchJson<GetUserStaffActionsResponse>(
+      apiUrl`admin/users/${userId}/staff-actions`,
+      { signal: spec.signal },
+    )
+    dispatch({ type: '@users/loadUsers', payload: res.users })
+
+    return res
+  })
+}
+
+export function adminAddStaffNote(
+  { userId, text }: { userId: SbUserId } & AdminStaffNoteTextRequest,
+  spec: RequestHandlingSpec<AdminStaffNoteResponse>,
+): ThunkAction {
+  return abortableThunk(spec, async dispatch => {
+    const res = await fetchJson<AdminStaffNoteResponse>(apiUrl`admin/users/${userId}/notes`, {
+      method: 'POST',
+      body: encodeBodyAsParams<AdminStaffNoteTextRequest>({ text }),
+      signal: spec.signal,
+    })
+    dispatch({ type: '@users/loadUsers', payload: res.users })
+
+    return res
+  })
+}
+
+export function adminEditStaffNote(
+  { userId, noteId, text }: { userId: SbUserId; noteId: string } & AdminStaffNoteTextRequest,
+  spec: RequestHandlingSpec<AdminStaffNoteResponse>,
+): ThunkAction {
+  return abortableThunk(spec, async dispatch => {
+    const res = await fetchJson<AdminStaffNoteResponse>(
+      apiUrl`admin/users/${userId}/notes/${noteId}`,
+      {
+        method: 'PATCH',
+        body: encodeBodyAsParams<AdminStaffNoteTextRequest>({ text }),
+        signal: spec.signal,
+      },
+    )
+    dispatch({ type: '@users/loadUsers', payload: res.users })
+
+    return res
+  })
+}
+
+export function adminDeleteStaffNote(
+  { userId, noteId }: { userId: SbUserId; noteId: string },
+  spec: RequestHandlingSpec<void>,
+): ThunkAction {
+  return abortableThunk(spec, async () => {
+    await fetchJson<void>(apiUrl`admin/users/${userId}/notes/${noteId}`, {
+      method: 'DELETE',
+      signal: spec.signal,
+    })
   })
 }
 

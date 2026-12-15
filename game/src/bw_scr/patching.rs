@@ -83,26 +83,29 @@ impl BwScr {
 
             let address = self.load_snp_list.0 as usize - base;
             exe.hook_closure_address(LoadSnpList, load_snp_list_hook, address);
-            #[cfg(debug_assertions)]
-            if crate::input_latency_probe::enabled() || crate::hotkey_order_probe::enabled() {
-                let address = self.send_command as usize - base;
-                exe.hook_closure_address(
-                    SendCommand,
-                    move |data, len, orig| {
-                        let game = self.game();
-                        if !game.is_null() && !data.is_null() {
-                            let command = std::slice::from_raw_parts(data, len);
+            // Each command the local player's input gives, on its way into the turn being
+            // assembled.
+            let address = self.send_command as usize - base;
+            exe.hook_closure_address(
+                SendCommand,
+                move |data, len, orig| {
+                    let game = self.game();
+                    if !game.is_null() && !data.is_null() {
+                        let command = std::slice::from_raw_parts(data, len);
+                        self.note_command_sent(command);
+                        #[cfg(debug_assertions)]
+                        {
                             crate::input_latency_probe::on_send_command(
                                 command,
                                 (*game).frame_count,
                             );
                             crate::hotkey_order_probe::on_send_command(command);
                         }
-                        orig(data, len)
-                    },
-                    address,
-                );
-            }
+                    }
+                    orig(data, len)
+                },
+                address,
+            );
             // The UDP server seems to be just Bonjour stuff, which we don't use.
             let address = self.start_udp_server.0 as usize - base;
             exe.hook_closure_address(StartUdpServer, |_, _| 1, address);
@@ -119,6 +122,7 @@ impl BwScr {
                     let slice = commands::filter_invalid_commands(
                         slice,
                         are_recorded_replay_commands != 0,
+                        is_replay,
                         is_observer,
                         self.unit_array().map(|units| units.len()),
                         &self.game_command_lengths,
@@ -159,18 +163,21 @@ impl BwScr {
                         ),
                         false => slice,
                     };
-                    #[cfg(debug_assertions)]
                     if !is_replay
                         && unique_command_user == self.local_unique_player_id.resolve()
                         && !rollback_resimulating()
                     {
-                        let game = self.game();
-                        if !game.is_null() {
-                            crate::input_latency_probe::on_local_commands(
-                                &slice,
-                                (*game).frame_count,
-                                &self.game_command_lengths,
-                            );
+                        self.note_local_commands_running(&slice);
+                        #[cfg(debug_assertions)]
+                        {
+                            let game = self.game();
+                            if !game.is_null() {
+                                crate::input_latency_probe::on_local_commands(
+                                    &slice,
+                                    (*game).frame_count,
+                                    &self.game_command_lengths,
+                                );
+                            }
                         }
                     }
                     let mut sync_seen = false;
@@ -198,6 +205,7 @@ impl BwScr {
                             }
                             match command {
                                 [commands::id::REPLAY_SEEK, rest @ ..] if rest.len() == 4
+                                    && is_replay
                                     && are_recorded_replay_commands == 0 => {
                                         let frame = LittleEndian::read_u32(rest);
                                         let game = self.game();
@@ -431,20 +439,14 @@ impl BwScr {
                         self.unique_command_user.write(player.into());
                         ids
                     });
-                    // A replay's chat history records each frame once, and a frame's lines are
-                    // all printed by the end of its step: its commands run ahead of it, and BW may
-                    // advance the frame count partway through it.
-                    let replay = game_thread::is_replay();
-                    if replay {
-                        let frame = self.current_game_frame();
-                        self.chat_history.lock().begin_replay_step(frame);
+                    // A replay's chat history matches the lines a pass over a frame prints
+                    // against the ones it already holds, and a frame's pass starts with its step.
+                    if game_thread::is_replay() {
+                        self.chat_history.lock().begin_replay_step();
                     }
                     crate::remembered_buildings::begin_step(self);
                     orig();
                     crate::remembered_buildings::after_step(self);
-                    if replay {
-                        self.chat_history.lock().finish_replay_step();
-                    }
                     #[cfg(debug_assertions)]
                     if let Some((local, command_user)) = local_ids {
                         self.local_unique_player_id.write(local);
@@ -453,9 +455,15 @@ impl BwScr {
                     self.sample_game_stats();
                     game_thread::after_step_game();
                     self.update_team_colors_from_alliances();
+                    #[cfg(debug_assertions)]
+                    {
+                        self.call_pylon_aura_function_if_asked();
+                        self.audit_client_sprite_pool();
+                    }
                 },
                 address,
             );
+            self.install_client_sprite_pool_hooks(&mut exe, base);
             match self
                 .update_unit_visibility
                 .filter(|_| self.replay_skins.is_some())
@@ -865,6 +873,22 @@ impl BwScr {
                 },
                 address,
             );
+            let address = self.check_order_requirements.0 as usize - base;
+            exe.hook_closure_address(
+                CheckOrderRequirements,
+                |order, player, unit, orig| {
+                    game_thread::check_command_requirements(order, player, unit, orig)
+                },
+                address,
+            );
+            let address = self.check_tech_use_requirements.0 as usize - base;
+            exe.hook_closure_address(
+                CheckTechUseRequirements,
+                |tech, player, unit, orig| {
+                    game_thread::check_command_requirements(tech, player, unit, orig)
+                },
+                address,
+            );
 
             if let Some(ref patch) = self.replay_minimap_patch {
                 let address = patch.address.0 as usize - base;
@@ -1072,6 +1096,27 @@ impl BwScr {
                             if should_announce(Kind::GameMessage, key(bytes)) {
                                 orig(text, duration);
                             }
+                        },
+                        address.0 as usize - base,
+                    );
+                }
+
+                // The recall, and the function that moves the view to the group before calling
+                // it, each read the group's units out of the game's table.
+                if let Some(address) = self.activate_selection_hotkey {
+                    exe.hook_closure_address(
+                        ActivateSelectionHotkey,
+                        move |group, orig| {
+                            self.recall_selection_hotkey(group as u8, || orig(group));
+                        },
+                        address.0 as usize - base,
+                    );
+                }
+                if let Some(address) = self.center_and_activate_selection_hotkey {
+                    exe.hook_closure_address(
+                        CenterAndActivateSelectionHotkey,
+                        move |group, orig| {
+                            self.recall_selection_hotkey(group as u8, || orig(group));
                         },
                         address.0 as usize - base,
                     );

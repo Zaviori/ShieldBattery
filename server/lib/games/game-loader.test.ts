@@ -1,4 +1,5 @@
 import { register } from '@prometheus-io/client'
+import { EventEmitter } from 'node:events'
 import { container } from 'tsyringe'
 import { afterEach, beforeEach, describe, expect, Mock, test, vi } from 'vitest'
 import { timeoutPromise } from '../../../common/async/timeout-promise'
@@ -112,9 +113,10 @@ function makeMapInfo(): MapInfo {
   }
 }
 
-function makeClient(userId: SbUserId) {
+function makeClient(userId: SbUserId, clientId = `client-${userId}`) {
   return {
     userId,
+    clientId,
     subscribe: vi.fn(),
     unsubscribe: vi.fn(),
   }
@@ -163,6 +165,7 @@ describe('games/game-loader/GameLoader', () => {
   }
   let activityStatusService: { setInGame: ReturnType<typeof vi.fn> }
   let gameLifecycleEvents: GameLifecycleEvents
+  let clientSocketsManager: EventEmitter
   let gameLoader: GameLoader
 
   beforeEach(() => {
@@ -188,6 +191,7 @@ describe('games/game-loader/GameLoader', () => {
     }
     activityStatusService = { setInGame: vi.fn() }
     gameLifecycleEvents = new GameLifecycleEvents(new Clock())
+    clientSocketsManager = new EventEmitter()
 
     gameLoader = new GameLoader(
       publisher as any,
@@ -208,6 +212,7 @@ describe('games/game-loader/GameLoader', () => {
       } as any,
       activityStatusService as any,
       gameLifecycleEvents,
+      clientSocketsManager as any,
     )
   })
 
@@ -437,6 +442,62 @@ describe('games/game-loader/GameLoader', () => {
     expect(error.code).toBe(GameLoadErrorType.Timeout)
     return error
   }
+
+  describe('clients that connect mid-load', () => {
+    const gameId = 'reconnect-game'
+
+    test('a reconnected player is subscribed and told about a cancellation', async () => {
+      const { load } = await startNetworkedLoad(gameId)
+      const reconnected = makeClient(p1)
+      clientSocketsManager.emit('newClient', reconnected)
+
+      expect(reconnected.subscribe).toHaveBeenCalledTimes(1)
+      const path = reconnected.subscribe.mock.calls[0][0]
+      gameLoader.cancelLoadingWithoutBlame(gameId)
+      expect(publisher.publish).toHaveBeenCalledWith(
+        path,
+        expect.objectContaining({ type: 'cancelLoading', gameId }),
+      )
+      await load
+    })
+
+    test("only the app instance a player's load started on is subscribed", async () => {
+      const { load } = await startNetworkedLoad(gameId)
+      const bystander = makeClient(makeSbUserId(99))
+      const otherInstance = makeClient(p1, 'another-app-instance')
+      clientSocketsManager.emit('newClient', bystander)
+      clientSocketsManager.emit('newClient', otherInstance)
+
+      expect(bystander.subscribe).not.toHaveBeenCalled()
+      expect(otherInstance.subscribe).not.toHaveBeenCalled()
+      gameLoader.cancelLoadingWithoutBlame(gameId)
+      await load
+    })
+
+    test('the subscription is removed when the load completes', async () => {
+      const { load } = await startNetworkedLoad(gameId)
+      const reconnected = makeClient(p1)
+      clientSocketsManager.emit('newClient', reconnected)
+
+      gameLoader.registerGameAsLoaded(gameId, p1)
+      gameLoader.registerGameAsLoaded(gameId, p2)
+      await load
+
+      expect(reconnected.unsubscribe).toHaveBeenCalledWith(reconnected.subscribe.mock.calls[0][0])
+    })
+
+    test('the subscription is removed when the load is cancelled', async () => {
+      const { load } = await startNetworkedLoad(gameId)
+      const reconnected = makeClient(p1)
+      clientSocketsManager.emit('newClient', reconnected)
+
+      gameLoader.cancelLoadingWithoutBlame(gameId)
+      await load
+      await Promise.resolve()
+
+      expect(reconnected.unsubscribe).toHaveBeenCalledWith(reconnected.subscribe.mock.calls[0][0])
+    })
+  })
 
   describe('lobby violations', () => {
     beforeEach(() => vi.useFakeTimers())

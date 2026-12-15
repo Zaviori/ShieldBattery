@@ -10,6 +10,7 @@ import {
 } from '../../../common/constants'
 import { getErrorStack } from '../../../common/errors'
 import { MAX_IMAGE_SIZE_BYTES } from '../../../common/images'
+import { ACCOUNT_DELETION_GRACE_DAYS } from '../../../common/users/account-deletion'
 import { RestrictionKind } from '../../../common/users/restrictions'
 import { LOGIN_NAME_CHANGE_COOLDOWN_MS } from '../../../common/users/sb-user'
 import { UserErrorCode } from '../../../common/users/user-network'
@@ -33,6 +34,7 @@ import {
   minLength,
   regex,
   required,
+  trimmed,
 } from '../../forms/validators'
 import { graphql, useFragment } from '../../gql'
 import { longTimestamp } from '../../i18n/date-formats'
@@ -40,7 +42,7 @@ import { useFormat } from '../../i18n/locale-formats'
 import { MaterialIcon } from '../../icons/material/material-icon'
 import logger from '../../logging/logger'
 import { useAutoFocusRef } from '../../material/auto-focus'
-import { FilledButton, TextButton } from '../../material/button'
+import { DestructiveOutlinedButton, FilledButton, TextButton } from '../../material/button'
 import { Card } from '../../material/card'
 import { Dialog } from '../../material/dialog'
 import { PasswordTextField } from '../../material/password-text-field'
@@ -71,6 +73,11 @@ const Section = styled.div``
 
 const SectionHeader = styled.div`
   ${titleLarge};
+  margin-bottom: 16px;
+`
+
+const DeleteAccountSummary = styled(BodyMedium)`
+  color: var(--theme-on-surface-variant);
   margin-bottom: 16px;
 `
 
@@ -183,6 +190,13 @@ export function UserAccountSettings() {
   const selfUser = useSelfUser()
   const reduxEmailVerified = selfUser?.emailVerified
 
+  const deleteAccountSummary = t('settings.user.account.deleteAccount.summary', {
+    defaultValue_one:
+      'Deleting your account removes your email, password, and profile details. You have {{count}} day after requesting it to change your mind.',
+    defaultValue:
+      'Deleting your account removes your email, password, and profile details. You have {{count}} days after requesting it to change your mind.',
+    count: ACCOUNT_DELETION_GRACE_DAYS,
+  })
   const snackbarController = useSnackbarController()
   const avatarFileInputRef = useRef<HTMLInputElement>(null)
   const [avatarUpdating, setAvatarUpdating] = useState(false)
@@ -464,25 +478,39 @@ export function UserAccountSettings() {
           testName='change-password-button'
         />
       </Section>
+
+      <Section>
+        <SectionHeader>
+          {t('settings.user.account.deleteAccount.header', 'Delete account')}
+        </SectionHeader>
+        <DeleteAccountSummary>{deleteAccountSummary}</DeleteAccountSummary>
+        <DestructiveOutlinedButton
+          label={t('settings.user.account.deleteAccount.button', 'Delete account')}
+          onClick={() => {
+            dispatch(openDialog({ type: DialogType.DeleteAccount }))
+          }}
+          testName='delete-account-button'
+        />
+      </Section>
     </Root>
   )
 }
 
-const StyledDialog = styled(Dialog)`
+export const StyledDialog = styled(Dialog)`
   max-width: 480px;
 `
 
-const FormSpacer = styled.div`
+export const FormSpacer = styled.div`
   height: 16px;
 `
 
-const ErrorMessage = styled.div`
+export const ErrorMessage = styled.div`
   ${bodyLarge};
   color: var(--theme-error);
   padding-bottom: 16px;
 `
 
-const currentPasswordValidator = composeValidators(
+export const currentPasswordValidator = composeValidators(
   required(t =>
     t('settings.user.account.passwordValidator.current', 'Enter your current password'),
   ),
@@ -498,7 +526,7 @@ const confirmNewPasswordValidator = composeValidators(
   ),
 )
 
-const TEXT_INPUT_PROPS = {
+export const TEXT_INPUT_PROPS = {
   autoCapitalize: 'off',
   autoCorrect: 'off',
   spellCheck: false,
@@ -642,12 +670,14 @@ export function ChangePasswordDialog(props: CommonDialogProps) {
   )
 }
 
-const emailValidator = composeValidators(
-  required(t => t('settings.user.account.changeEmail.requiredError', 'Enter an email address')),
-  minLength(EMAIL_MINLENGTH),
-  maxLength(EMAIL_MAXLENGTH),
-  regex(EMAIL_PATTERN, t =>
-    t('settings.user.account.changeEmail.patternError', 'Enter a valid email address'),
+const emailValidator = trimmed(
+  composeValidators(
+    required(t => t('settings.user.account.changeEmail.requiredError', 'Enter an email address')),
+    minLength(EMAIL_MINLENGTH),
+    maxLength(EMAIL_MAXLENGTH),
+    regex(EMAIL_PATTERN, t =>
+      t('settings.user.account.changeEmail.patternError', 'Enter a valid email address'),
+    ),
   ),
 )
 
@@ -690,7 +720,7 @@ export function ChangeEmailDialog(props: ChangeEmailDialogProps) {
       setErrorMessage(undefined)
       changeEmail({
         currentPassword: model.currentPassword,
-        email: model.email,
+        email: model.email.trim(),
       })
         .then(result => {
           if (result.error) {

@@ -1,3 +1,4 @@
+import { SbChannelId } from '../chat'
 import {
   EncodedMatchupString,
   GameDurationFilter,
@@ -12,6 +13,7 @@ import { MapInfoJson } from '../maps'
 import { MatchmakingSeasonJson, MatchmakingType, SeasonId } from '../matchmaking'
 import { SbPolicyType } from '../policies/policy-type'
 import type { SbPermissions } from '../typeshare'
+import { BanReasonKind } from './ban-reasons'
 import { RestrictionKind, RestrictionReason } from './restrictions'
 import { SbUser, SelfUserJson } from './sb-user'
 import { SbUserId } from './sb-user-id'
@@ -58,9 +60,15 @@ export enum UserErrorCode {
   InvalidCode = 'invalidCode',
   InvalidCredentials = 'invalidCredentials',
   AccountBanned = 'accountBanned',
+  /**
+   * The credentials were correct, but the account is scheduled for deletion. Logging in requires
+   * explicitly canceling that deletion (see `AccountPendingDeletionErrorData`).
+   */
+  AccountPendingDeletion = 'accountPendingDeletion',
   SessionExpired = 'sessionExpired',
   UsernameTakenOrRestricted = 'usernameTaken',
   MachineBanned = 'machineBanned',
+  EmailBanned = 'emailBanned',
   TooManyAccounts = 'tooManyAccounts',
   ClientSetupRequired = 'clientSetupRequired',
   ClientVerificationFailed = 'clientVerificationFailed',
@@ -68,6 +76,18 @@ export enum UserErrorCode {
   UnsupportedMachine = 'unsupportedMachine',
   InappropriateImage = 'inappropriateImage',
   AvatarUploadRestricted = 'avatarUploadRestricted',
+  /** The action may only be taken by whoever wrote the thing it acts on (e.g. a staff note). */
+  NotAuthor = 'notAuthor',
+}
+
+/** The data included alongside an `AccountBanned` error when logging in to a banned account. */
+export interface AccountBannedErrorData {
+  /** The text the ban gives the player as its reason, if any. */
+  reason?: string
+  /** The preset the ban was given for, if any. Can be a kind this client doesn't know about. */
+  reasonKind?: BanReasonKind
+  /** When the ban ends, in ms since the epoch. */
+  expiration: number
 }
 
 /** Information returned for /users/:id/profile, intended to be able to fill out a profile page. */
@@ -130,6 +150,17 @@ export interface GetUserByNameResponse {
 
 /** The most users a name search returns. */
 export const SEARCH_USERS_LIMIT = 10
+
+/** The query of `GET /users/search`. */
+export interface SearchUsersRequest {
+  /** The start of the names to find. */
+  q: string
+  /**
+   * Narrows the search to the members of this channel. The requester has to be a member of it (or
+   * a server moderator).
+   */
+  channelId?: SbChannelId
+}
 
 export interface SearchUsersResponse {
   /** Users whose name starts with the searched text, shortest names first. */
@@ -205,10 +236,18 @@ export interface BanHistoryEntry {
   bannedBy?: SbUserId
   startTime: Date
   endTime: Date
+  /** The text shown to the banned player as the reason, if any. */
   reason?: string
+  /** The preset the ban was given for. Absent for bans given a free-text reason (or none). */
+  reasonKind?: BanReasonKind
+  /** Admin-only notes about the ban (never shown to the user). */
+  adminNotes?: string
   source: BanSource
   cascadedFrom?: SbUserId
+  /** The game the moderator was looking at when taking this action, if any. */
   gameId?: string
+  /** The game report the moderator was looking at when taking this action, if any. */
+  gameReportId?: string
   unbannedBy?: SbUserId
   unbannedAt?: Date
   unbanReason?: string
@@ -224,9 +263,12 @@ export function toBanHistoryEntryJson(entry: BanHistoryEntry) {
     startTime: Number(entry.startTime),
     endTime: Number(entry.endTime),
     reason: entry.reason,
+    reasonKind: entry.reasonKind,
+    adminNotes: entry.adminNotes,
     source: entry.source,
     cascadedFrom: entry.cascadedFrom,
     gameId: entry.gameId,
+    gameReportId: entry.gameReportId,
     unbannedBy: entry.unbannedBy,
     unbannedAt: entry.unbannedAt ? Number(entry.unbannedAt) : undefined,
     unbanReason: entry.unbanReason,
@@ -241,7 +283,22 @@ export interface AdminGetBansResponse {
 
 export interface AdminBanUserRequest {
   endTime: number
+  /**
+   * The preset the ban is given for, one of `ADMIN_BAN_REASON_KINDS`. When it is anything other
+   * than `Other`, the preset's label is shown to the player and `reason` must not be set.
+   */
+  reasonKind?: BanReasonKind
+  /**
+   * Text shown to the banned player as the reason. Only allowed with no `reasonKind` (a free-text
+   * reason) or with `Other`.
+   */
   reason?: string
+  /** Admin-only notes about the ban (never shown to the user). */
+  adminNotes?: string
+  /** The game the moderator was looking at when taking this action, if any. */
+  gameId?: string
+  /** The game report the moderator was looking at when taking this action, if any. */
+  gameReportId?: string
 }
 
 export interface AdminBanUserResponse {
@@ -276,6 +333,10 @@ export interface UserRestrictionHistoryEntry {
   endTime: Date
   reason?: RestrictionReason
   adminNotes?: string
+  /** The game the moderator was looking at when taking this action, if any. */
+  gameId?: string
+  /** The game report the moderator was looking at when taking this action, if any. */
+  gameReportId?: string
   /** The admin who lifted this restriction early, if it was lifted by an admin. */
   liftedBy?: SbUserId
   /** When this restriction was lifted early. `endTime` is moved to this time on a lift. */
@@ -298,6 +359,8 @@ export function toUserRestrictionHistoryJson(
     endTime: Number(entry.endTime),
     reason: entry.reason,
     adminNotes: entry.adminNotes,
+    gameId: entry.gameId,
+    gameReportId: entry.gameReportId,
     liftedBy: entry.liftedBy,
     liftedAt: entry.liftedAt !== undefined ? Number(entry.liftedAt) : undefined,
     liftReason: entry.liftReason,
@@ -315,6 +378,10 @@ export interface AdminApplyRestrictionRequest {
   endTime: number
   reason?: RestrictionReason
   adminNotes?: string
+  /** The game the moderator was looking at when taking this action, if any. */
+  gameId?: string
+  /** The game report the moderator was looking at when taking this action, if any. */
+  gameReportId?: string
 }
 
 export interface AdminApplyRestrictionResponse {

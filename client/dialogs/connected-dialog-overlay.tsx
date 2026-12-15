@@ -79,6 +79,9 @@ const ReportGameDialog = React.lazy(async () => ({
 const RulesDialog = React.lazy(async () => ({
   default: (await import('../rules/rules')).RulesDialog,
 }))
+const PunishFromReportDialog = React.lazy(async () => ({
+  default: (await import('../games/punish-from-report-dialog')).PunishFromReportDialog,
+}))
 const RefundGamePointsDialog = React.lazy(async () => ({
   default: (await import('../games/refund-game-points-dialog')).RefundGamePointsDialog,
 }))
@@ -196,6 +199,9 @@ const ChangeLoginNameDialog = React.lazy(async () => ({
 const ChangePasswordDialog = React.lazy(async () => ({
   default: (await import('../settings/user/account-settings')).ChangePasswordDialog,
 }))
+const DeleteAccountDialog = React.lazy(async () => ({
+  default: (await import('../settings/user/delete-account-dialog')).DeleteAccountDialog,
+}))
 const ShieldBatteryHealthDialog = React.lazy(async () => ({
   default: (await import('../starcraft/shieldbattery-health')).ShieldBatteryHealthDialog,
 }))
@@ -204,6 +210,9 @@ const StarcraftHealthCheckupDialog = React.lazy(async () => ({
 }))
 const RemoveUserAvatarDialog = React.lazy(async () => ({
   default: (await import('../users/remove-user-avatar-dialog')).RemoveUserAvatarDialog,
+}))
+const StaffNoteDeleteConfirmation = React.lazy(async () => ({
+  default: (await import('../users/admin/staff-note-delete-dialog')).StaffNoteDeleteConfirmation,
 }))
 const TwitchRemoveLiveStreamConfirmation = React.lazy(async () => ({
   default: (await import('../twitch/remove-live-stream-dialog')).TwitchRemoveLiveStreamConfirmation,
@@ -270,6 +279,8 @@ function getDialog(dialogType: DialogType): {
       return { component: ChatCommandHelpDialog }
     case DialogType.CreatePlaylist:
       return { component: CreatePlaylistDialog }
+    case DialogType.DeleteAccount:
+      return { component: DeleteAccountDialog }
     case DialogType.DeletePlaylist:
       return { component: DeletePlaylistDialog }
     case DialogType.DiscordActivityPrompt:
@@ -332,6 +343,8 @@ function getDialog(dialogType: DialogType): {
       return { component: PostMatchDialog }
     case DialogType.PrivacyPolicy:
       return { component: PrivacyPolicyDialog }
+    case DialogType.PunishFromReport:
+      return { component: PunishFromReportDialog }
     case DialogType.RemoveUserAvatar:
       return { component: RemoveUserAvatarDialog }
     case DialogType.RenamePlaylist:
@@ -352,6 +365,8 @@ function getDialog(dialogType: DialogType): {
       return { component: SimpleDialog }
     case DialogType.ShieldBatteryHealth:
       return { component: ShieldBatteryHealthDialog }
+    case DialogType.StaffNoteDeleteConfirmation:
+      return { component: StaffNoteDeleteConfirmation }
     case DialogType.StarcraftHealth:
       return { component: StarcraftHealthCheckupDialog }
     case DialogType.TermsOfService:

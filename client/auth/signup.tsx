@@ -10,8 +10,7 @@ import { useForm, useFormCallbacks } from '../forms/form-hook'
 import { composeValidators, requireChecked } from '../forms/validators'
 import i18n from '../i18n/i18next'
 import { FilledButton } from '../material/button'
-import { CheckBox, CheckBoxProps } from '../material/check-box'
-import { InputError } from '../material/input-error'
+import { CheckBoxWithError } from '../material/check-box'
 import { PasswordTextField } from '../material/password-text-field'
 import { TextField } from '../material/text-field'
 import { useAppDispatch } from '../redux-hooks'
@@ -26,6 +25,7 @@ import {
 } from './auth-form-validators'
 import { AuthLayout } from './auth-layout'
 import { useRedirectAfterLogin } from './auth-utils'
+import { SessionRestoreNotice } from './session-restore-notice'
 import { UserErrorDisplay } from './user-error-display'
 
 const StyledForm = styled.form`
@@ -77,23 +77,6 @@ function DialogLink({
 const CheckBoxes = styled.div`
   margin-bottom: 16px;
 `
-
-const CheckBoxError = styled(InputError)`
-  padding-left: 30px;
-  padding-bottom: 4px;
-`
-
-function CheckBoxWithError({
-  errorText,
-  ...checkboxProps
-}: { errorText?: string } & CheckBoxProps) {
-  return (
-    <>
-      <CheckBox {...checkboxProps} />
-      {errorText ? <CheckBoxError error={errorText} /> : null}
-    </>
-  )
-}
 
 interface SignupModel {
   username: string
@@ -158,7 +141,7 @@ export function Signup() {
         signUp(
           {
             username: model.username,
-            email: model.email,
+            email: model.email.trim(),
             password: model.password,
             locale: i18n.language,
             signupCode: model.signupCode,
@@ -186,6 +169,7 @@ export function Signup() {
   return (
     <AuthLayout title={t('auth.signup.title', 'Create account')}>
       {lastError ? <UserErrorDisplay error={lastError} /> : null}
+      <SessionRestoreNotice />
       <StyledForm noValidate={true} onSubmit={submit}>
         {showCodeInput ? (
           <TextField
