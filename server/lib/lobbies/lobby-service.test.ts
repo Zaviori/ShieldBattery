@@ -69,6 +69,7 @@ import { TypedPublisher } from '../websockets/typed-publisher'
 import { getPlayerSlotPositions, openSlot, removePlayer, SlotPosition } from './lobby'
 import { knownRegionOrUndefined, LobbyService } from './lobby-service'
 import { getLobbyIdByJoinCode, getLobbyJoinCode, getLobbySummary } from './lobby-summaries'
+import { saveLobbySeries } from './saved-lobby-series-models'
 
 function region(id: string): GameServerRegion {
   return {
@@ -193,6 +194,10 @@ vi.mock('../chat/chat-models', async () => {
   const actual = await vi.importActual<typeof import('../chat/chat-models')>('../chat/chat-models')
   return { ...actual, findChannelsByName: vi.fn() }
 })
+
+vi.mock('./saved-lobby-series-models', () => ({
+  saveLobbySeries: vi.fn().mockResolvedValue(undefined),
+}))
 
 vi.mock('../games/game-models', async () => {
   const actual =
@@ -5634,6 +5639,65 @@ describe('lobbies/lobby-service', () => {
       await launchGame(id)
       expect(lastLoadRequest()).not.toHaveProperty('bestOf')
       expect(lobbyService.bestOfs.get(id)![0].games).toHaveLength(2)
+    })
+
+    test('is saved once a game launches as part of it, and again whenever it changes', async () => {
+      const save = asMockedFunction(saveLobbySeries)
+      save.mockClear()
+      const id = await createTeamLobby()
+      startBestOf([[H], [J]], { title: 'Final' })
+      expect(save).not.toHaveBeenCalled()
+
+      const first = await playGame(id, H)
+      const second = await playGame(id, H)
+      await flushAsync()
+
+      const saved = save.mock.calls.map(([series]) => series)
+      expect(saved.length).toBeGreaterThanOrEqual(3)
+      expect(new Set(saved.map(series => series.id)).size).toBe(1)
+      expect(saved[0]).toEqual({
+        id: saved[0].id,
+        hostId: H,
+        title: 'Final',
+        length: 3,
+        sides: [[H], [J]],
+        games: [{ gameId: first, players: PLAYED, status: 'pending' }],
+      })
+      expect(saved.at(-1)).toEqual({
+        id: saved[0].id,
+        hostId: H,
+        title: 'Final',
+        length: 3,
+        sides: [[H], [J]],
+        games: [
+          { gameId: first, players: PLAYED, status: 'won', winner: 0 },
+          { gameId: second, players: PLAYED, status: 'won', winner: 0 },
+        ],
+        outcome: { kind: 'won', winner: 0 },
+      })
+    })
+
+    test('each series a lobby plays is saved as its own', async () => {
+      const save = asMockedFunction(saveLobbySeries)
+      save.mockClear()
+      const id = await createTeamLobby()
+      startBestOf([[H], [J]], { length: 1 })
+      const earlier = await playGame(id, H)
+      startBestOf([[H], [J]], { length: 1 })
+      const later = await playGame(id, J)
+      await flushAsync()
+
+      const lastSaveById = new Map(save.mock.calls.map(([series]) => [series.id, series]))
+      expect(Array.from(lastSaveById.values())).toEqual([
+        expect.objectContaining({
+          games: [{ gameId: earlier, players: PLAYED, status: 'won', winner: 0 }],
+          outcome: { kind: 'won', winner: 0 },
+        }),
+        expect.objectContaining({
+          games: [{ gameId: later, players: PLAYED, status: 'won', winner: 1 }],
+          outcome: { kind: 'won', winner: 1 },
+        }),
+      ])
     })
 
     test('a game neither side (or both) won counts for nobody', async () => {

@@ -1,4 +1,5 @@
 import { nanoid } from 'nanoid'
+import { randomUUID } from 'node:crypto'
 import { singleton } from 'tsyringe'
 import { ReadonlyDeep } from 'type-fest'
 import createDeferred, { Deferred } from '../../../common/async/deferred'
@@ -88,6 +89,7 @@ import {
   LobbySlotCreateEvent,
   LobbySummaryJson,
 } from '../../../common/lobbies/lobby-network'
+import { toSavedLobbySeries } from '../../../common/lobbies/saved-lobby-series'
 import { SbLobbyId } from '../../../common/lobbies/sb-lobby-id'
 import * as Slots from '../../../common/lobbies/slot'
 import { Slot, SlotType } from '../../../common/lobbies/slot'
@@ -138,6 +140,7 @@ import {
   setLobbySeatsGetter,
   setLobbySummaryGetter,
 } from './lobby-summaries'
+import { saveLobbySeries } from './saved-lobby-series-models'
 
 export class LobbyServiceError extends CodedError<LobbyServiceErrorCode> {}
 
@@ -777,6 +780,16 @@ export class LobbyService {
    * host has changed the sides since.
    */
   readonly bestOfLaunchSides = new Map<string, LobbyBestOfSides>()
+  /**
+   * The ids that the best-of series each lobby has played this session are saved under, in the
+   * order of `bestOfs`. A series gets one once its first game launches.
+   */
+  private readonly savedBestOfIds = new Map<SbLobbyId, string[]>()
+  /**
+   * Settles once every save of a best-of series asked for so far is done. They're saved one at a
+   * time, so an older version of a series never replaces a newer one.
+   */
+  private bestOfSaves: Promise<void> = Promise.resolve()
   readonly lobbyPlayerNetwork = new LobbyPlayerNetworkStore()
   /** A lobby's normalized join code, keyed by lobby id. Populated at create, gone once it closes. */
   private readonly lobbyJoinCodes = new Map<SbLobbyId, string>()
@@ -956,6 +969,7 @@ export class LobbyService {
       type: updated.outcome ? 'bestOfEnded' : 'bestOfUpdated',
       bestOf: updated,
     })
+    this._saveRunningBestOf(lobby)
   }
 
   /**
@@ -991,7 +1005,35 @@ export class LobbyService {
     } else if (!correction) {
       this._publishTo(lobby, { type: 'bestOfUpdated', bestOf: updated })
     }
+    this._saveRunningBestOf(lobby)
     return updated
+  }
+
+  /**
+   * Saves the last best-of series a lobby started as it is now, so that it outlives the lobby. A
+   * series is only saved once a game has launched as part of it, since only its games can lead
+   * anyone to it later.
+   */
+  private _saveRunningBestOf(lobby: Lobby) {
+    const list = this.bestOfs.get(lobby.id) ?? []
+    const bestOf = list.at(-1)
+    if (!bestOf?.games.some(game => !isBestOfAddedResult(game))) {
+      return
+    }
+
+    let savedIds = this.savedBestOfIds.get(lobby.id)
+    if (!savedIds) {
+      savedIds = []
+      this.savedBestOfIds.set(lobby.id, savedIds)
+    }
+    const index = list.length - 1
+    savedIds[index] ??= randomUUID()
+    const series = toSavedLobbySeries(savedIds[index], lobby.host.userId, bestOf)
+    this.bestOfSaves = this.bestOfSaves
+      .then(() => saveLobbySeries(series))
+      .catch(err => {
+        logger.error({ err, seriesId: series.id }, "error saving a lobby's best-of series")
+      })
   }
 
   /**
@@ -3359,6 +3401,7 @@ export class LobbyService {
       }
     }
     this.bestOfs.delete(lobbyId)
+    this.savedBestOfIds.delete(lobbyId)
     for (const [gameId, waitingLobbyId] of this.seriesGameLobbies) {
       if (waitingLobbyId === lobbyId) {
         this.seriesGameLobbies.delete(gameId)
